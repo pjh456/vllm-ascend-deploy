@@ -333,6 +333,7 @@ VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 - **additional-config**：`s-additional.json.example` 是 A2/A3 单实例模板（shared expert DP、FlashComm1、CPU 绑定、关闭 fused MC2 等）；A3 可把 `enable_static_kernel` 改为 `true`。注意：当前 vLLM 0.32 的 `Qwen4Exp HC` **不支持 sequence-parallel MoE**，而 Ascend 上 `enable_flashcomm1` 就是 SP MoE 开关；`TP8 + EP` 时必须保持 `enable_flashcomm1: false`，否则会报 `Qwen4Exp HC does not support sequence-parallel MoE`。等后续 vllm-ascend 支持 Qwen4Exp 的 SP 后再开。
 - **KV 池**：`S_KV_TRANSFER_CONFIG` 指向 `kv-single.json`，内容是官方 KV Cache Pool 的 PD-Mixed 用法：`AscendStoreConnector` + `kv_role=kv_both` + `backend=memcache`。单实例会额外启动 `kv-meta`（MetaService），`mmc-local.conf` 的 `world_size` 不小于 TP，池大小约为 `rank 数 × dram.size`（例如 8 × 64GB = 512GB）。不需要池时把 `S_KV_TRANSFER_CONFIG` 置空。
 - **/dev/shm**：单实例仍复用 `mmc-shm`。启用 KV 池时按池大小留足（例如 512GB 池配 `MMC_SHM_SIZE=640g`）；不启用池时 `128g` 左右即可。tmpfs 只按实际写入计费，上限大不会直接占内存。
+- **A2 上的 Union GBSA**：vllm-ascend 从 #21627（11-25）起把 Qwen4Exp 的 prefill 切到 Union GBSA，依赖 `QsaUnionInputs` 算子；该算子只注册了 `ascend950` / `ascend910_93`，A2（`ascend910b`）的镜像里没有，会报 `aclnnQsaUnionInputs or aclnnQsaUnionInputsGetWorkspaceSize not in libopapi.so`。A2 上必须在 additional-config 里加 `"enable_qsa_union_prefill": false`（prefill 退回标准 GBSA），并把 vllm-ascend 固定到含 PR #23521 的分支（`deploy/vllm034-261129-a2` = `e4bf195` + 该 PR）；A3/A5 保持默认（Union）即可。
 - **镜像与版本**：Qwen3.8-Flash-Next 需要 vllm-ascend `v0.26.0rc` 以上，推荐 `v0.32.0rc`；不要拿跑 Qwen3.6/3.8-27B 的旧镜像直接启动。
 
 ## 常用命令
@@ -523,6 +524,7 @@ c=32 on 快 8%）：关掉后每步慢 8~13%（SP 确实省每卡计算），但
 | decode 的池命中率始终为 0 | 确认 `mmc-shm` 同时挂载到 P/D，且 `kv-meta` 只有一份 |
 | `docker compose config` 报项目名非法 | 主机名含点号时用 Makefile 的封装，不要手敲 `-p` |
 | 长 prompt 并发上不去 | 看 decode 的 `vllm:kv_cache_usage_perc` 与 `request_queue_time_seconds` |
+| 启动正常，第一条长请求报 `aclnnQsaUnionInputs ... not in libopapi.so` | A2 镜像没有 Union GBSA 算子：additional-config 加 `"enable_qsa_union_prefill": false`，并用含 PR #23521 的 vllm-ascend 分支 |
 | 引擎日志刷 `Trying to connect to 127.0.0.1:6000 ... errno:111` / `[RECOVER] attempt N/5` | KV 池的 MemCache config store 没在跑：多半是 `down` 之后只用 `up-service --no-deps` 重建了引擎，`kv-meta` 没回来。用 `make up HOST=...` 把整个栈拉起 |
 | 第一次请求 TTFT 1~2 分钟，之后就正常 | 引擎的 JIT/建图还没热身，先打一条长请求预热（`make perf HOST=... ARGS=warmup`） |
 
