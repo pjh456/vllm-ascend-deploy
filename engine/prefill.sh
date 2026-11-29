@@ -16,10 +16,9 @@ CAPTURE_MODE="$(effective P CAPTURE_MODE)"
 
 build_args P
 
-CAPTURE="$(capture_sizes "$MAX_SEQS" "$SPEC")"
 ARGS+=(
   --compilation-config
-  "{\"cudagraph_mode\":\"$CAPTURE_MODE\",\"cudagraph_capture_sizes\":[$CAPTURE]}"
+  "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC")"
 )
 
 if [[ -n "${DRAFT:-}" ]]; then

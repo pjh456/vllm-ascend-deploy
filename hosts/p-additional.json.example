@@ -1,5 +1,7 @@
 {
-  "enable_cpu_binding": true,
+  "ascend_warmup_config": {
+    "enable_early_nz_warmup": true
+  },
   "rejection_sampler_config": {
     "enable_entropy_verify": true
   },

@@ -123,3 +123,23 @@ capture_sizes() {
   local seqs="${1:?max_num_seqs}" spec="${2:?spec_tokens}"
   python3 -c "s=$spec+1; print(','.join(str(s*i) for i in range(1,$seqs+1)))"
 }
+
+# 生成 V2 runner 的 compilation-config。
+#   FULL / FULL_DECODE_ONLY：prefill 按 token 数、decode 按请求数分别建图
+#   PIECEWISE / NONE：统一按 token 数（旧行为）
+# 旧字段 cudagraph_capture_sizes 在 V2 runner 下已弃用。
+compilation_config() {
+  local mode="${1:?cudagraph_mode}" seqs="${2:?max_num_seqs}" spec="${3:?spec_tokens}"
+  local tokens requests
+  tokens="$(capture_sizes "$seqs" "$spec")"
+  case "$mode" in
+    *FULL*)
+      requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
+      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s],"decode_cudagraph_capture_request_sizes":[%s]}' \
+        "$mode" "$tokens" "$requests"
+      ;;
+    *)
+      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s]}' "$mode" "$tokens"
+      ;;
+  esac
+}

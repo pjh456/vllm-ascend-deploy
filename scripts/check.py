@@ -214,7 +214,10 @@ def main() -> int:
     step = spec + 1
     seqs = int(effective_env(real, "S" if mode == "single" else "P", "MAX_NUM_SEQS") or 0)
     print(f"mode: {mode}")
-    print(f"capture sizes: {step}..{step * seqs}，共 {seqs} 个（步长 {step}）")
+    print(
+        f"capture grid: prefill token {step}..{step * seqs}（{seqs} 档）；"
+        f"decode request 1..{seqs}（{seqs} 档）"
+    )
 
     if errors:
         for item in errors:

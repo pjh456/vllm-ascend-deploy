@@ -149,7 +149,7 @@ make logs HOST=node1
 
 | 文件 | 内容 | 是否提交 |
 |---|---|---|
-| `env/common.env` | 与加速器无关的通用变量（`OMP_*`、`PYTHONHASHSEED`、`VLLM_USE_V2_MODEL_RUNNER`） | 是 |
+| `env/common.env` | 与加速器无关的通用变量（`OMP_*`、`PYTHONHASHSEED`） | 是 |
 | `hosts/<host>/runtime.env` | 加速器/镜像相关（`HCCL_*`、`ASCEND_*`、`PYTORCH_NPU_ALLOC_CONF`） | 否 |
 | `hosts/<host>/.env` | IP、网卡、端口、模型路径、引擎参数、KV 连接器 | 否 |
 
@@ -164,6 +164,22 @@ VLLM_ASCEND_FETCH_PROXY=http://YOUR_PROXY:PORT
 ```
 
 容器启动时会先 `git fetch` + `checkout` 再 `exec vllm`；不设置则直接使用镜像自带版本。镜像版本与分支不一致的典型症状是 DFlash2 / aclgraph 相关的 `Forward context is not set` 断言。
+
+固定一个“必须生效”的补丁分支时，再加 `VLLM_ASCEND_PIN_REQUIRED=1`，fetch 失败直接退出，避免静默跑回镜像版本。
+
+当前 1.2 固定的是 `deploy/vllm034-261129`（基线与镜像 commit `f6be13ce9` 一致，只多两个 Python 补丁）：
+
+- `e4bf195`：`_process_async_load_request()` 漏传 `skip_save`。decode（`kv_consumer`）+ `enable_lookup` 首次命中 KV 池时，该函数会为“本步没被调度的请求”造出一个 save job，而 Core 没有对应 block table，`_apply_current_save_block_ids()` 直接断言 `Missing Core save block table` 并杀死 EngineCore。断言是上游 `a5df1888be`（#21167）新加的；旧版本同样会造这个无效 save job，但 worker 侧 `can_put=False` 会忽略，所以升级前不报错。这个补丁在 V1/V2 下都需要。
+- `fc82366`：`MooncakeConnectorV1` 的非 DCP 路径按绝对 token 下标索引 remote block，而 prefill 对 sliding-window 组（DFlash2 draft）只发布窗口尾部 4 页，长 prompt 必然越界。**这是 V1 的补丁**；1.2 已经切到 `MooncakeConnectorV2`，V2 的 `pull_worker._compute_group_block_ids` 本来就有窗口偏移逻辑，所以这个补丁在 V2 下不生效也不必要。
+
+#### KV 连接器选择（V1 / V2）
+
+1.2 现在用 `MooncakeConnectorV2`（`kv-p.json` / `kv-d.json` 的第一个子连接器）：
+
+- V2 默认 pull 模式（`use_layerwise=false`），启动日志会打印 `MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer` 和 `Using LBHNC KV cache layout`；decode 仍可用 `FULL_DECODE_ONLY`。
+- 端口：worker 握手占 `[kv_port, kv_port + TP×DP×PP×PCP)`，再加一个 scheduler control port（`kv_port + max_device_id + dp_index`）。TP4 时 P 为 `28000-28004`、D 为 `28100-28104`。
+- V1 在 hybrid + DFlash2（draft 是 sliding-window 组）+ 长 prompt 下会触发 `Insufficient remote KV blocks for PD transfer`，新部署直接用 V2。
+- 切换连接器会改变 KV 物理布局，必须从空池开始（`make down` 会清掉 `/dev/shm` 里的 memcache 段），不要把旧池对象接回来。
 
 #### 切换 vLLM 的 fork / 分支
 
@@ -207,7 +223,8 @@ VLLM_FETCH_PROXY=http://YOUR_PROXY:PORT
 - 不以上述前缀开头的变量只作配置，不会变成参数
 - 只有推导不出名字的才需要映射：`TP`、`SERVED_NAME`、`PREFIX_RETENTION`、`TOOL_PARSER`、`CHAT_TEMPLATE_KWARGS`、`MODEL_LOADER_CONFIG`、`ENABLE_EP`
 - `NPUS`、`CAPTURE_MODE`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER` 只给脚本用，不生成参数
-- capture sizes 由 `MAX_NUM_SEQS × (SPEC_TOKENS + 1)` 自动生成，不再手写数组
+- compilation-config 由脚本生成（V2 runner 的新字段）：prefill 用 token 网格 `MAX_NUM_SEQS × (SPEC_TOKENS + 1)`，decode 的 FULL 图用请求数网格 `1..MAX_NUM_SEQS`；不再手写已弃用的 `cudagraph_capture_sizes`
+- 新版 `additional_config`：`ascend_warmup_config.enable_early_nz_warmup` 可把首次 NZ format cast 与权重加载重叠，缩短启动；dense Qwen3.5-family（`text_config.model_type=qwen3_5_text`）在 TP>1 时可用 `enable_flashcomm1` 开 dense SP，建议先在 P 实例验证，D 还要满足 DFlash2 的 `n×(K+1)` capture 约束
 - 单实例模式下 `S_*` 覆盖 `COMMON_*`；例如 `S_MAX_NUM_SEQS` 会覆盖 `COMMON_MAX_NUM_SEQS`
 
 用 `make args` 可以在真正启动前看到拼装结果；未知变量会变成 `--flag` 并由 vLLM 报错，所以建议每次改完参数先预览一次。
