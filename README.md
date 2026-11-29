@@ -167,10 +167,9 @@ VLLM_ASCEND_FETCH_PROXY=http://YOUR_PROXY:PORT
 
 固定一个“必须生效”的补丁分支时，再加 `VLLM_ASCEND_PIN_REQUIRED=1`，fetch 失败直接退出，避免静默跑回镜像版本。
 
-当前 1.2 固定的是 `deploy/vllm034-261129`（基线与镜像 commit `f6be13ce9` 一致，只多两个 Python 补丁）：
+当前 1.2 固定的是 `deploy/vllm034-261129`（基线与镜像 commit `f6be13ce9` 一致，只多一个 Python 补丁）：
 
 - `e4bf195`：`_process_async_load_request()` 漏传 `skip_save`。decode（`kv_consumer`）+ `enable_lookup` 首次命中 KV 池时，该函数会为“本步没被调度的请求”造出一个 save job，而 Core 没有对应 block table，`_apply_current_save_block_ids()` 直接断言 `Missing Core save block table` 并杀死 EngineCore。断言是上游 `a5df1888be`（#21167）新加的；旧版本同样会造这个无效 save job，但 worker 侧 `can_put=False` 会忽略，所以升级前不报错。这个补丁在 V1/V2 下都需要。
-- `fc82366`：`MooncakeConnectorV1` 的非 DCP 路径按绝对 token 下标索引 remote block，而 prefill 对 sliding-window 组（DFlash2 draft）只发布窗口尾部 4 页，长 prompt 必然越界。**这是 V1 的补丁**；1.2 已经切到 `MooncakeConnectorV2`，V2 的 `pull_worker._compute_group_block_ids` 本来就有窗口偏移逻辑，所以这个补丁在 V2 下不生效也不必要。
 
 #### KV 连接器选择（V1 / V2）
 
