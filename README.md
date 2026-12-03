@@ -242,6 +242,8 @@ P_ADDITIONAL_CONFIG=@/opt/vllm/hosts/<host>/p-additional.json,@/opt/vllm/hosts/<
 
 `full_mode=false` 是 decode-only（默认推荐）；`full_mode=true` 时 vllm-ascend 会关闭 ACLGraph，文档建议同时加 `--enforce-eager`（配了投机解码时按文档处理）。Xlite 支持的模型、`block_size` / 并发等约束见 vllm-ascend 的 `graph_mode` 文档。
 
+注意 xlite 适配器是按模型 `config.json` 的 `architectures` 注册的：启用前先确认它在支持列表里（当前如 `Qwen3_5ForConditionalGeneration` / `Qwen3_5MoeForConditionalGeneration` 还不在列表，强行启用会在建模型时报 `... not supported!`）。
+
 ### 参数命名约定
 
 `engine/build_args.sh` 把环境变量自动转成 CLI 参数：
