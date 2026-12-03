@@ -61,7 +61,7 @@ def merge(dst, src):
 
 
 for path in sys.argv[1].split(","):
-    with open(path, encoding="utf-8") as fh:
+    with open(path.removeprefix("@"), encoding="utf-8") as fh:
         merge(out, json.load(fh))
 print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
 PY

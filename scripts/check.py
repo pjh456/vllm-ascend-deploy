@@ -52,7 +52,7 @@ def config_paths(key: str, value: str) -> list[str]:
     if not value.startswith("@"):
         return []
     paths = value[1:].split(",") if key.endswith("ADDITIONAL_CONFIG") else [value[1:]]
-    return [path for path in paths if path]
+    return [path.removeprefix("@") for path in paths if path]
 
 
 def parse_env(path: str) -> dict[str, str]:
