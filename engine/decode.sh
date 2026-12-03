@@ -15,6 +15,7 @@ CAPTURE_MODE="$(effective D CAPTURE_MODE)"
 : "${MAX_SEQS:?MAX_NUM_SEQS 未设置}" "${SPEC:?SPEC_TOKENS 未设置}" "${D_CAPTURE_MODE:?D_CAPTURE_MODE 未设置}"
 
 build_args D
+install_extra_pip_packages D
 
 ARGS+=(
   --compilation-config

@@ -28,7 +28,8 @@ declare -A ALIAS=(
 # 去掉 P_/D_/S_ 前缀后命中这些后缀的变量不生成参数
 #   NPUS / CAPTURE_MODE / COMPILATION_CONFIG：由脚本自行拼装
 #   SPEC_*：给 single.sh 拼装 speculative-config 用
-SKIP_KEYS=" NPUS CAPTURE_MODE COMPILATION_CONFIG SPEC_TOKENS SPEC_METHOD SPEC_ENFORCE_EAGER "
+#   EXTRA_PIP_PACKAGES：给 common.sh 补装镜像外的包用
+SKIP_KEYS=" NPUS CAPTURE_MODE COMPILATION_CONFIG SPEC_TOKENS SPEC_METHOD SPEC_ENFORCE_EAGER EXTRA_PIP_PACKAGES "
 
 ARGS=()
 
@@ -41,6 +42,31 @@ _flag_of() {
   fi
 }
 
+# 逗号分隔的多个 JSON 文件按顺序深层合并：对象递归合并，数组/标量后者覆盖前者。
+# 只用于 additional-config 这类可以整体合并的 JSON 参数。
+merge_json_files() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+
+out = {}
+
+
+def merge(dst, src):
+    for key, value in src.items():
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            merge(dst[key], value)
+        else:
+            dst[key] = value
+
+
+for path in sys.argv[1].split(","):
+    with open(path, encoding="utf-8") as fh:
+        merge(out, json.load(fh))
+print(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
 _add() {
   local key=$1 val=$2 flag
   [[ -z "$val" ]] && return 0
@@ -48,7 +74,13 @@ _add() {
   case "$val" in
     true)  ARGS+=("--$flag"); return 0 ;;
     false) return 0 ;;
-    @*)    val="$(cat "${val#@}")" ;;
+    @*)
+      if [[ "$flag" == "additional-config" && "$val" == *,* ]]; then
+        val="$(merge_json_files "${val#@}")"
+      else
+        val="$(cat "${val#@}")"
+      fi
+      ;;
   esac
   ARGS+=("--$flag" "$val")
 }

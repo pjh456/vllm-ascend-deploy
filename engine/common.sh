@@ -89,6 +89,70 @@ if [[ "${DRY_RUN:-0}" != "1" && -n "${VLLM_ASCEND_BRANCH:-}" ]]; then
     "${VLLM_ASCEND_PIN_REQUIRED:-0}"
 fi
 
+# 可选：补装镜像未自带的 Python 包（例如 xlite），避免为一个小包重建镜像。
+# 变量按 build_args.sh 的约定解析：
+#   <P|D|S>_EXTRA_PIP_PACKAGES > COMMON_EXTRA_PIP_PACKAGES > EXTRA_PIP_PACKAGES
+# 安装到 /root/.cache（宿主机 ${CACHE_ROOT}）下按规格哈希命名的目录，再前置到 PYTHONPATH：
+#   - 同一组规格只装一次，容器重建/重启直接复用；
+#   - 默认 --no-deps，避免在完整 vLLM 环境里重复安装/升级 torch、numpy 等；
+#   - EXTRA_PIP_ARGS 可替换默认 pip 参数；内网源用 PIP_INDEX_URL / PIP_TRUSTED_HOST。
+EXTRA_PIP_ROOT="${EXTRA_PIP_ROOT:-/root/.cache/vllm-ascend/pip}"
+
+install_extra_pip_packages() {
+  local prefix="${1:?P/D/S}" specs
+  specs="$(effective "$prefix" EXTRA_PIP_PACKAGES)"
+  [[ -n "$specs" ]] || return 0
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    echo "[pip] DRY_RUN: would install: $specs" >&2
+    return 0
+  fi
+
+  local key dir tmp
+  key="$(printf '%s\n%s\n%s\n' \
+    "$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" \
+    "${EXTRA_PIP_ARGS:---no-deps}" "$specs" | sha256sum | cut -c1-16)"
+  dir="${EXTRA_PIP_ROOT}/${key}"
+
+  # 没有 .complete 的目录是上次中断留下的半成品，可以安全清掉
+  if [[ -e "$dir" && ! -f "$dir/.complete" ]]; then
+    rm -rf "$dir"
+  fi
+
+  if [[ ! -f "$dir/.complete" ]]; then
+    echo "[pip] installing extras: $specs"
+    tmp="${dir}.tmp.$$"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+
+    local -a pip_args=(--disable-pip-version-check --no-input --target "$tmp")
+    if [[ -n "${EXTRA_PIP_ARGS:-}" ]]; then
+      local -a pip_extra=()
+      read -r -a pip_extra <<< "$EXTRA_PIP_ARGS"
+      pip_args+=("${pip_extra[@]}")
+    else
+      pip_args+=(--no-deps)
+    fi
+
+    # specs 允许用空格分隔多个包，故意不引用
+    # shellcheck disable=SC2086
+    if ! python3 -m pip install "${pip_args[@]}" $specs; then
+      rm -rf "$tmp"
+      echo "[pip] ERROR: 额外包安装失败: $specs" >&2
+      exit 1
+    fi
+
+    touch "$tmp/.complete"
+    if ! mv -T "$tmp" "$dir" 2>/dev/null; then
+      rm -rf "$tmp"  # 另一个容器先完成了同一份安装
+    fi
+  fi
+
+  case ":${PYTHONPATH:-}:" in
+    *":$dir:"*) ;;
+    *) export PYTHONPATH="$dir${PYTHONPATH:+:$PYTHONPATH}" ;;
+  esac
+}
+
 # DRY_RUN 只拼参数，跳过所有重量级初始化
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
   # jemalloc：按镜像实际情况挑第一个存在的，避免写死路径后静默失效

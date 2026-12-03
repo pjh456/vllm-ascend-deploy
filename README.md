@@ -78,6 +78,7 @@ make init HOST=node1 MODE=single  # 单实例模式
 #    .env / runtime.env / host.yaml / mooncake.json
 #    kv-p.json / kv-d.json / p-additional.json / d-additional.json
 #    单实例还要看 s-additional.json / engram.json
+#    要叠加 XliteGraph 等额外配置时看 xlite.json（见「additional-config 叠加」）
 #    mmc-local.conf / mmc-meta.conf
 
 # 3. router 使用 shim（复用 vllm 镜像，无需额外构建）
@@ -110,7 +111,7 @@ make logs HOST=node1
 ├── env/
 │   └── common.env               # 与加速器无关的通用环境变量（提交）
 ├── engine/
-│   ├── common.sh                # 派生值、库路径、capture 计算
+│   ├── common.sh                # 派生值、库路径、补装额外包、capture 计算
 │   ├── build_args.sh            # 环境变量 -> vLLM CLI 参数
 │   ├── prefill.sh               # PD 模式：exec vllm serve
 │   ├── decode.sh                # PD 模式：exec vllm serve
@@ -133,6 +134,7 @@ make logs HOST=node1
     ├── p-additional.json.example
     ├── d-additional.json.example
     ├── s-additional.json.example # 单实例 additional-config 模板
+    ├── xlite.json.example       # additional-config 覆盖片段（XliteGraph 等，可选）
     ├── engram.json.example      # 单实例 Engram/PLE 模板
     ├── kv-single.json.example   # 单实例 MemCache KV 池（kv_both）模板
     ├── mmc-local.conf.example
@@ -199,7 +201,46 @@ VLLM_FETCH_PROXY=http://YOUR_PROXY:PORT
 - 容器内直连 GitHub 可能被拦（典型报错 `OpenSSL SSL_read: SSL_ERROR_SYSCALL`），此时必须配 `VLLM_FETCH_PROXY`（与 `VLLM_ASCEND_FETCH_PROXY` 可以用同一个代理）。
 - fetch 失败默认**静默回退**到镜像自带版本；验证分支时建议加 `VLLM_PIN_REQUIRED=1`（vllm-ascend 对应 `VLLM_ASCEND_PIN_REQUIRED=1`），拉不到就直接退出，避免"以为在跑分支、其实在跑镜像"。
 
+#### 镜像外的额外 Python 包（例如 xlite）
 
+镜像里没有、但 vLLM 运行时需要 `import` 的包，不必为此重建镜像。在 `hosts/<host>/runtime.env` 里按与 CLI 参数相同的 P/D/S 前缀约定写：
+
+```bash
+# P/D/S 共享
+EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
+# 只给 decode 装（覆盖 COMMON_ 与全局）；prefill 用 P_，单实例用 S_
+# D_EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
+```
+
+容器启动时会在 `exec vllm` 之前安装到 `/root/.cache/vllm-ascend/pip/<hash>`（宿主机是 `${CACHE_ROOT}/vllm-ascend/pip/<hash>`），并把该目录前置到 `PYTHONPATH`：
+
+- 目录名由 Python 版本、包规格和 `EXTRA_PIP_ARGS` 哈希得到；同一组规格只装一次，容器重建/重启直接复用。
+- 默认加 `--no-deps`：镜像已经是完整的 vLLM 环境，避免 pip 把 `torch` / `numpy` 再装一份；包依赖不在镜像里时，把依赖也写进列表，或改用自建镜像。
+- 内网源用 `PIP_INDEX_URL` / `PIP_EXTRA_INDEX_URL` / `PIP_TRUSTED_HOST`，需要代理时同时设 `HTTP_PROXY` / `HTTPS_PROXY`；要改 pip 行为时设 `EXTRA_PIP_ARGS`（会替换默认的 `--no-deps`）。
+- `make args` 只打印 `[pip] DRY_RUN: would install: ...`，不会真的安装；第一次 `make up` 才装。P/D 同时启动时用临时目录 + 原子 rename，避免并发装出半成品。
+- 版本要和 vllm-ascend 分支的 requirements 对齐（当前分支的 `requirements-nightly.txt` 是 `xlite==0.2.0rc5`）；换镜像后如果 ABI 不匹配，删掉 `${CACHE_ROOT}/vllm-ascend/pip` 或换一个 spec 即可。
+- 没有外网时可以把 wheel 放到 `hosts/<host>/`（仓库以只读方式挂到 `/opt/vllm`），`EXTRA_PIP_PACKAGES` 直接写容器内路径，例如 `/opt/vllm/hosts/<host>/xlite-0.2.0rc5-cp312-cp312-manylinux2014_aarch64.whl`。
+
+#### additional-config 叠加
+
+`P_/D_/S_ADDITIONAL_CONFIG` 除了单个 `@file`，也支持逗号分隔的多个 JSON 文件，按顺序做深层合并（对象递归合并，数组/标量后者覆盖前者）：
+
+```bash
+P_ADDITIONAL_CONFIG=@/opt/vllm/hosts/<host>/p-additional.json,@/opt/vllm/hosts/<host>/xlite.json
+```
+
+这样可以把实验特性的配置单独放在 `xlite.json` 里，不用改基础模板。`make init` 会生成一份 `hosts/<host>/xlite.json`（默认关闭）；要用时把 `enabled` 改成 `true`，并把上面的路径接到对应的 `*_ADDITIONAL_CONFIG`。以 XliteGraph 为例：
+
+```json
+{
+  "xlite_graph_config": {
+    "enabled": true,
+    "full_mode": false
+  }
+}
+```
+
+`full_mode=false` 是 decode-only（默认推荐）；`full_mode=true` 时 vllm-ascend 会关闭 ACLGraph，文档建议同时加 `--enforce-eager`（配了投机解码时按文档处理）。Xlite 支持的模型、`block_size` / 并发等约束见 vllm-ascend 的 `graph_mode` 文档。
 
 ### 参数命名约定
 
@@ -216,12 +257,13 @@ VLLM_FETCH_PROXY=http://YOUR_PROXY:PORT
 | `P_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/<host>/kv-p.json` | 参数值从文件读取（JSON） |
 | `S_ENGRAM_CONFIG=@/opt/vllm/hosts/<host>/engram.json` | 读成 `--engram-config '<json>'` |
 | `S_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/<host>/kv-single.json` | 读成 `--kv-transfer-config '<json>'` |
+| `EXTRA_PIP_PACKAGES=xlite==0.2.0rc5` | 启动前补装到缓存目录，不生成 CLI 参数 |
 
 - 大写转小写、下划线转连字符
 - `P_` / `D_` / `S_` 同名键会覆盖 `COMMON_` 键
 - 不以上述前缀开头的变量只作配置，不会变成参数
 - 只有推导不出名字的才需要映射：`TP`、`SERVED_NAME`、`PREFIX_RETENTION`、`TOOL_PARSER`、`CHAT_TEMPLATE_KWARGS`、`MODEL_LOADER_CONFIG`、`ENABLE_EP`
-- `NPUS`、`CAPTURE_MODE`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER` 只给脚本用，不生成参数
+- `NPUS`、`CAPTURE_MODE`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`EXTRA_PIP_PACKAGES` 只给脚本用，不生成参数
 - compilation-config 由脚本生成（V2 runner 的新字段）：prefill 用 token 网格 `MAX_NUM_SEQS × (SPEC_TOKENS + 1)`，decode 的 FULL 图用请求数网格 `1..MAX_NUM_SEQS`；不再手写已弃用的 `cudagraph_capture_sizes`
 - 新版 `additional_config`：`ascend_warmup_config.enable_early_nz_warmup` 可把首次 NZ format cast 与权重加载重叠，缩短启动；dense Qwen3.5-family（`text_config.model_type=qwen3_5_text`）在 TP>1 时可用 `enable_flashcomm1` 开 dense SP，建议先在 P 实例验证，D 还要满足 DFlash2 的 `n×(K+1)` capture 约束
 - 单实例模式下 `S_*` 覆盖 `COMMON_*`；例如 `S_MAX_NUM_SEQS` 会覆盖 `COMMON_MAX_NUM_SEQS`

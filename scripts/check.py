@@ -47,6 +47,14 @@ def localize(value: str) -> str:
     return path
 
 
+def config_paths(key: str, value: str) -> list[str]:
+    """@file 形式的参数值；additional-config 允许逗号分隔多个文件。"""
+    if not value.startswith("@"):
+        return []
+    paths = value[1:].split(",") if key.endswith("ADDITIONAL_CONFIG") else [value[1:]]
+    return [path for path in paths if path]
+
+
 def parse_env(path: str) -> dict[str, str]:
     out: dict[str, str] = {}
     with open(path, encoding="utf-8") as fh:
@@ -122,18 +130,20 @@ def main() -> int:
 
     required_json = set(JSON_FILES) if mode == "pd" else set()
 
-    # @file 形式的参数值：容器内路径 /opt/vllm/... 映射回仓库根目录
+    # @file 形式的参数值：容器内路径 /opt/vllm/... 映射回仓库根目录。
+    # additional-config 允许逗号分隔多个文件，这里逐个校验。
     for key, value in real.items():
-        if not applicable(key, mode) or not value.startswith("@"):
+        if not applicable(key, mode):
             continue
-        path = localize(value)
-        if not os.path.isfile(path):
-            errors.append(f"{key} 指向的文件不存在: {value}")
-        elif path.endswith(".json") and os.path.basename(path) not in required_json:
-            try:
-                json.load(open(path, encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                errors.append(f"{key} 指向的 JSON 非法: {exc}")
+        for raw in config_paths(key, value):
+            path = localize("@" + raw)
+            if not os.path.isfile(path):
+                errors.append(f"{key} 指向的文件不存在: @{raw}")
+            elif path.endswith(".json") and os.path.basename(path) not in required_json:
+                try:
+                    json.load(open(path, encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    errors.append(f"{key} 指向的 JSON 非法: @{raw}: {exc}")
 
     capture_keys = ("S_CAPTURE_MODE",) if mode == "single" else ("P_CAPTURE_MODE", "D_CAPTURE_MODE")
     for key in capture_keys:
