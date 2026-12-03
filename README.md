@@ -214,7 +214,7 @@ EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
 
 容器启动时会在 `exec vllm` 之前安装到 `/root/.cache/vllm-ascend/pip/<hash>`（宿主机是 `${CACHE_ROOT}/vllm-ascend/pip/<hash>`），并把该目录前置到 `PYTHONPATH`：
 
-- 目录名由 Python 版本、包规格和 `EXTRA_PIP_ARGS` 哈希得到；同一组规格只装一次，容器重建/重启直接复用。
+- 目录名由 Python 版本、包规格和 `EXTRA_PIP_ARGS` 哈希得到；同一组规格只装一次，容器重建/重启直接复用。pip 自身的下载缓存不再保留（`--no-cache-dir`），避免和 `CACHE_ROOT` 的权限/生命周期纠缠。
 - 默认加 `--no-deps`：镜像已经是完整的 vLLM 环境，避免 pip 把 `torch` / `numpy` 再装一份；包依赖不在镜像里时，把依赖也写进列表，或改用自建镜像。
 - 内网源用 `PIP_INDEX_URL` / `PIP_EXTRA_INDEX_URL` / `PIP_TRUSTED_HOST`，需要代理时同时设 `HTTP_PROXY` / `HTTPS_PROXY`；要改 pip 行为时设 `EXTRA_PIP_ARGS`（会替换默认的 `--no-deps`）。
 - `make args` 只打印 `[pip] DRY_RUN: would install: ...`，不会真的安装；第一次 `make up` 才装。P/D 同时启动时用临时目录 + 原子 rename，避免并发装出半成品。

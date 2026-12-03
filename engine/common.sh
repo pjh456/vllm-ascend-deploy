@@ -124,7 +124,7 @@ install_extra_pip_packages() {
     rm -rf "$tmp"
     mkdir -p "$tmp"
 
-    local -a pip_args=(--disable-pip-version-check --no-input --target "$tmp")
+    local -a pip_args=(--disable-pip-version-check --no-input --no-cache-dir --target "$tmp")
     if [[ -n "${EXTRA_PIP_ARGS:-}" ]]; then
       local -a pip_extra=()
       read -r -a pip_extra <<< "$EXTRA_PIP_ARGS"
