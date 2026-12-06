@@ -285,14 +285,27 @@ def main() -> int:
     if tp <= 0:
         errors.append("COMMON_TP 未设置")
 
-    spec = int(effective_env(real, "S" if mode == "single" else "P", "SPEC_TOKENS") or 0)
-    step = spec + 1
-    seqs = int(effective_env(real, "S" if mode == "single" else "P", "MAX_NUM_SEQS") or 0)
+    def capture_summary(prefix: str) -> str:
+        spec = int(effective_env(real, prefix, "SPEC_TOKENS") or 0)
+        step = spec + 1
+        seqs = int(effective_env(real, prefix, "MAX_NUM_SEQS") or 0)
+        mode_name = (effective_env(real, prefix, "CAPTURE_MODE") or "").upper()
+        if mode_name == "FULL_DECODE_ONLY":
+            return f"decode request 1..{seqs}（{seqs} 档）"
+        if "FULL" in mode_name:
+            return (
+                f"prefill token {step}..{step * seqs}（{seqs} 档）；"
+                f"decode request 1..{seqs}（{seqs} 档）"
+            )
+        if mode_name and mode_name != "NONE":
+            return f"prefill token {step}..{step * seqs}（{seqs} 档）"
+        return "eager（不抓图）"
+
     print(f"mode: {mode}")
-    print(
-        f"capture grid: prefill token {step}..{step * seqs}（{seqs} 档）；"
-        f"decode request 1..{seqs}（{seqs} 档）"
-    )
+    if mode == "single":
+        print(f"capture grid: {capture_summary('S')}")
+    else:
+        print(f"capture grid: P={capture_summary('P')}；D={capture_summary('D')}")
 
     if errors:
         for item in errors:
