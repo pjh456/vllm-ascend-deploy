@@ -11,6 +11,12 @@ set -euo pipefail
 : "${NIC:?NIC 未设置}"
 : "${MODEL:?MODEL 未设置}"
 
+# 热启动缓存：默认落到已挂载的 /root/.cache（compose 把 ${CACHE_ROOT} 挂在那里，
+# 容器重建后仍复用）。Triton 缓存来自 Qwen4 的线性注意力等自定义 kernel；
+# tiktoken 缓存是 tokenizer 的 BPE 文件，默认会落在 /tmp/data-gym-cache。
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${HOME:-/root}/.cache/triton}"
+export TIKTOKEN_CACHE_DIR="${TIKTOKEN_CACHE_DIR:-${HOME:-/root}/.cache/tiktoken}"
+
 # 由 BIND_IP / NIC 派生，避免在多处维护同一事实
 export HCCL_IF_IP="$BIND_IP"
 export GLOO_SOCKET_IFNAME="$NIC"

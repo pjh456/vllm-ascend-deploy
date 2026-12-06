@@ -525,6 +525,14 @@ stats 尾部、`npu-smi` 利用率，用来判断“是卡在通信/图没命中
 
 7. **static kernel 编译缓存必须挂载**
    `torch_npu` 把 static kernel 的 dump/编译产物和 `static_kernel_cache` 放在 `<cwd>/static_kernel_compile_outputs`。容器默认 cwd 是 `/workspace`，不挂载就会在每次 `down/up` 后重编。`compose.yaml` 固定 `working_dir: /workspace`，并把 `${STATIC_KERNEL_CACHE_DIR:-${CACHE_ROOT}/static-kernel}` 挂到该路径；同一 CANN、设备、算子图下重启会直接安装缓存 run 包。换镜像/CANN 版本或算子图变化导致缓存 key 变化时会自动 miss，需要强制重编就清空该目录。
+   Super kernel 不单独落盘：它和 static kernel 是同一次 `op_compiler` 调用（`--enable_super_kernel`），产物在同一个 `result_root`，配置也参与 cache key。因此同一挂载同时覆盖两者；从关到开只会多一份 cache key，不会复用错配置。注意只写 `enable_static_kernel=true` 而不写 `enable_super_kernel` 时，vllm-ascend 会默认把 super kernel 也打开，需要显式写 `false` 才能保持关闭。
+
+8. **其他热启动缓存**
+   `${CACHE_ROOT}` 已挂到 `/root/.cache`，vLLM 的 graph compile cache（`vllm/torch_compile_cache`）、`torch_extensions`、HuggingFace 等都在这里复用。`engine/common.sh` 另外把两个默认落在挂载点之外的缓存重定向进来：
+   - `TRITON_CACHE_DIR`：默认 `~/.triton/cache`（Qwen4 线性注意力等自定义 kernel 会写），改为 `/root/.cache/triton`
+   - `TIKTOKEN_CACHE_DIR`：默认 `/tmp/data-gym-cache`（tokenizer BPE），改为 `/root/.cache/tiktoken`
+
+   `/workspace/runtime`、`/workspace/static_kernel_install` 是运行期状态/已安装 kernel，不是可复用缓存，不挂载；`VLLM_RPC_BASE_PATH`、`vllm_dist_*` 等进程间 IPC 也不应持久化。
 
 ## 推送前自检
 
