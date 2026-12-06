@@ -523,6 +523,9 @@ stats 尾部、`npu-smi` 利用率，用来判断“是卡在通信/图没命中
 6. **单实例的 Engram/PLE 吃宿主内存**
    Qwen3.8-Flash-Next 的 51B n-gram 表在这个 w4a8 checkpoint 里是 BF16，约 95.4 GiB，通过 `--engram-config '{"cpu_offload":true}'` 放在宿主内存；机器至少预留 95.4 GiB + 运行余量（建议 128 GB 以上宿主内存）。`/dev/shm` 与宿主内存是两笔账，不要互相占用。单实例启动后 CPU 内存会明显上涨，属于正常现象。
 
+7. **static kernel 编译缓存必须挂载**
+   `torch_npu` 把 static kernel 的 dump/编译产物和 `static_kernel_cache` 放在 `<cwd>/static_kernel_compile_outputs`。容器默认 cwd 是 `/workspace`，不挂载就会在每次 `down/up` 后重编。`compose.yaml` 固定 `working_dir: /workspace`，并把 `${STATIC_KERNEL_CACHE_DIR:-${CACHE_ROOT}/static-kernel}` 挂到该路径；同一 CANN、设备、算子图下重启会直接安装缓存 run 包。换镜像/CANN 版本或算子图变化导致缓存 key 变化时会自动 miss，需要强制重编就清空该目录。
+
 ## 推送前自检
 
 ```bash

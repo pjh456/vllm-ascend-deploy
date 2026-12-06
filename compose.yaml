@@ -18,11 +18,15 @@ x-engine: &engine
     memlock: -1
     nofile: 1048576
   logging: *logging
+  # static kernel 编译产物按 <cwd>/static_kernel_compile_outputs 落盘；
+  # 固定 cwd 并挂载缓存目录，避免每次 down/up 重编（见 README「关键约束」）。
+  working_dir: /workspace
   volumes:
     - ${STACK_DIR}:/opt/vllm:ro
     - /etc/localtime:/etc/localtime:ro
     - ${MODEL_ROOT}:${MODEL_ROOT}:ro
     - ${CACHE_ROOT}:/root/.cache
+    - ${STATIC_KERNEL_CACHE_DIR:-/data/cache/static-kernel}:/workspace/static_kernel_compile_outputs
     - /usr/local/dcmi:/usr/local/dcmi
     - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
     - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
