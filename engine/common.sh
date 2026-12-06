@@ -206,7 +206,9 @@ compilation_config() {
   case "$mode" in
     FULL_DECODE_ONLY)
       requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
-      printf '{"cudagraph_mode":"%s","decode_cudagraph_capture_request_sizes":[%s]}' \
+      # 必须显式给空数组：省略该字段时 vLLM 会回退到 legacy shared_sizes，
+      # 反而生成一套 prefill 网格。
+      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[],"decode_cudagraph_capture_request_sizes":[%s]}' \
         "$mode" "$requests"
       ;;
     *FULL*)
