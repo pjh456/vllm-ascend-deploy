@@ -101,6 +101,23 @@ make logs HOST=node1
 
 `make up` 会按 `STACK_MODE` 启动对应 profile：PD 模式等 prefill / decode 的 `/health` 都通过后才启动 router，最多等待 30 分钟；单实例模式只等 `single` 的 `/health`。
 
+### PD proxy 实现（ROUTER_IMPL）
+
+`router` 支持两种 PD proxy，由 `hosts/<host>/.env` 的 `ROUTER_IMPL` 选择：
+
+| 值 | 实现 | 流程 | 适用 |
+|---|---|---|---|
+| `pd`（默认） | `shim/pd_proxy.py` | P 先 prefill，D 再按 `kv_transfer_params` 拉 KV | Mooncake pull、现有稳定路径 |
+| `layerwise` | `shim/load_balance_proxy_layerwise_server_example.py` | D 先分配 block，经 proxy `/v1/metaserver` 把目的参数交给 P，P 按层 push | Mooncake V2 `use_layerwise`、AscendStore layerwise |
+
+切到 `layerwise` 时必须同时满足：
+
+1. `kv-p.json` / `kv-d.json` 的 Mooncake 子 connector 设 `"use_layerwise": true`；
+2. AscendStore 若要开共享 buffer（`use_layerwise` + `layerwise_num_shared_buffers`），依赖上面的 push 提供 slot-release fence；
+3. `make check` 会把这三者做一致性校验，缺一项直接报错。
+
+`layerwise` 是官方实验路径（D-first），主要差异是控制流反转和 `/v1/metaserver`；仓库内的副本补了 `/v1/models` 透传，其余逻辑与官方示例一致。
+
 ## 目录结构
 
 ```
@@ -117,7 +134,10 @@ make logs HOST=node1
 │   ├── decode.sh                # PD 模式：exec vllm serve
 │   └── single.sh                # 单实例模式：exec vllm serve
 ├── shim/
-│   └── pd_proxy.py              # PD 编排 shim（转发 prefill 响应里的 KV 参数）
+│   ├── pd_proxy.py              # P-first PD proxy（ROUTER_IMPL=pd）
+│   ├── load_balance_proxy_layerwise_server_example.py
+│   │                            # D-first layerwise proxy（ROUTER_IMPL=layerwise）
+│   └── router_entry.py          # 按 ROUTER_IMPL 选择 proxy 并翻译参数
 ├── router/
 │   └── Dockerfile               # 可选：vllm-router 镜像（当前未使用）
 ├── scripts/

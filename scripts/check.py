@@ -17,7 +17,7 @@ PD_ONLY_KEYS = {
     "ROUTER_PREFILL_POLICY", "ROUTER_DECODE_POLICY",
 }
 # 兼容老配置：这些键允许缺省
-OPTIONAL_KEYS = {"STACK_MODE", "SPEC_ENFORCE_EAGER"}
+OPTIONAL_KEYS = {"STACK_MODE", "SPEC_ENFORCE_EAGER", "ROUTER_IMPL"}
 
 
 def applicable(key: str, mode: str) -> bool:
@@ -45,6 +45,24 @@ def localize(value: str) -> str:
     if path.startswith("/opt/vllm/"):
         path = os.path.join(ROOT, path[len("/opt/vllm/"):])
     return path
+
+
+def kv_children(path: str) -> dict[str, dict]:
+    """返回 KV 配置里的 connector 字典（兼容 MultiConnector 与单 connector）。"""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    name = data.get("kv_connector")
+    if name:
+        return {name: data}
+    return {
+        child.get("kv_connector"): child
+        for child in data.get("kv_connector_extra_config", {}).get("connectors", [])
+        if isinstance(child, dict) and child.get("kv_connector")
+    }
 
 
 def config_paths(key: str, value: str) -> list[str]:
@@ -182,6 +200,53 @@ def main() -> int:
                 )
         except (KeyError, TypeError, ValueError) as exc:
             errors.append(f"kv-p.json 结构异常: {exc}")
+
+    # proxy 实现与 KV 传输入口必须配套：
+    #   - Mooncake V2 layerwise push 需要 D-first proxy；
+    #   - AscendStore 的共享 layerwise buffer 需要 push 提供 slot-release fence。
+    router_impl = (real.get("ROUTER_IMPL") or "pd").strip().lower()
+    if router_impl not in ("pd", "layerwise"):
+        errors.append(f"ROUTER_IMPL 只能是 pd 或 layerwise: {router_impl}")
+    elif mode == "pd":
+        push: dict[str, bool] = {}
+        store_layerwise: dict[str, bool] = {}
+        for role, name in (("P", "kv-p.json"), ("D", "kv-d.json")):
+            children = kv_children(os.path.join(conf, name))
+            mooncake = children.get("MooncakeConnectorV2") or {}
+            mc_extra = mooncake.get("kv_connector_extra_config") or {}
+            push[role] = bool(mc_extra.get("use_layerwise"))
+            store = children.get("AscendStoreConnector") or {}
+            st_extra = store.get("kv_connector_extra_config") or {}
+            store_layerwise[role] = bool(
+                st_extra.get("use_layerwise")
+                or st_extra.get("layerwise_num_shared_buffers")
+            )
+
+        if any(store_layerwise.values()) and router_impl != "layerwise":
+            errors.append(
+                "AscendStore layerwise 需要 D-first proxy：设置 ROUTER_IMPL=layerwise"
+            )
+        if any(store_layerwise.values()) and not all(push.values()):
+            errors.append(
+                "AscendStore layerwise 需要 kv-p.json/kv-d.json 的 MooncakeConnectorV2 "
+                "use_layerwise=true（提供 slot-release fence）"
+            )
+        if router_impl == "layerwise":
+            if not all(push.values()):
+                errors.append(
+                    "ROUTER_IMPL=layerwise 需要 kv-p.json/kv-d.json 的 "
+                    "MooncakeConnectorV2 use_layerwise=true"
+                )
+            proxy = os.path.join(
+                ROOT, "shim", "load_balance_proxy_layerwise_server_example.py"
+            )
+            if not os.path.isfile(proxy):
+                errors.append(
+                    "ROUTER_IMPL=layerwise 缺少 "
+                    "shim/load_balance_proxy_layerwise_server_example.py"
+                )
+        elif any(push.values()):
+            errors.append("Mooncake use_layerwise=true 需要 ROUTER_IMPL=layerwise")
 
     mmc_path = os.path.join(conf, "mmc-local.conf")
     if mode == "pd" and os.path.isfile(mmc_path):

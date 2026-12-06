@@ -145,9 +145,10 @@ services:
       start_period: ${HEALTH_MAX_WAIT:-30m}
 
   # ---- PD 编排（shim，仅 PD 模式）----
-  # vllm-router 0.1.17 的 Mooncake 模式要求 prefill 在 8998 提供 /query bootstrap，
-  # 而 vllm-ascend 的 MooncakeConnectorV1 不提供；shim 直接转发 prefill 响应里的
-  # kv_transfer_params，已在旧部署验证。
+  # 默认 P-first shim：vllm-router 0.1.17 的 Mooncake 模式要求 prefill 在 8998
+  # 提供 /query bootstrap，而 vllm-ascend 的 MooncakeConnectorV1 不提供；shim
+  # 直接转发 prefill 响应里的 kv_transfer_params，已在旧部署验证。
+  # ROUTER_IMPL=layerwise 时改用官方 D-first layerwise proxy（layerwise push 必需）。
   router:
     profiles: ["pd"]
     image: ${VLLM_IMAGE}
@@ -165,9 +166,11 @@ services:
       - /etc/localtime:/etc/localtime:ro
     environment:
       LB_PROXY_LOG_FILE: /tmp/pd_proxy.log
+      # pd = 自研 P-first proxy（默认）；layerwise = 官方 D-first layerwise proxy
+      ROUTER_IMPL: ${ROUTER_IMPL:-pd}
     command:
       - python3
-      - /opt/vllm/shim/pd_proxy.py
+      - /opt/vllm/shim/router_entry.py
       - --host
       - ${BIND_IP}
       - --port
