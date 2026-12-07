@@ -909,4 +909,5 @@ if __name__ == "__main__":
     global_args = parse_args()
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    # 关掉 uvicorn access log，避免 /healthcheck 轮询刷屏；代理自身仍打印请求日志。
+    uvicorn.run(app, host=global_args.host, port=global_args.port, access_log=False)

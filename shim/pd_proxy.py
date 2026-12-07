@@ -777,7 +777,9 @@ async def reset_prefix_cache(request: Request):
 def main() -> None:
     args = get_args()
     setup_logging(args.log_level)
-    uvicorn.run(app, host=args.host, port=args.port)
+    # 关掉 uvicorn 的 access log：/healthcheck 每 5-15 秒一次会把日志刷满，
+    # 真正的请求生命周期日志由本模块的 logger 输出（req=... phase_...）。
+    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
 
 
 if __name__ == "__main__":
