@@ -23,6 +23,11 @@ SAMPLE_TEXT = (
     "streaming tokens at a steady rate. "
 )
 
+# 宿主机 shell 常带 http_proxy，而 no_proxy 的 CIDR（100.64.0.0/10）requests
+# 不支持，会把本地端点也送进代理并拿到 503。被测端点一律直连。
+SESSION = requests.Session()
+SESSION.trust_env = False
+
 
 def build_prompt(
     base_url: str, model: str, target_tokens: int, timeout: float, tag: str = ""
@@ -48,7 +53,7 @@ def fit_prompt(base_url: str, model: str, text: str, target_tokens: int, timeout
 
 def count_tokens(base_url: str, model: str, text: str, timeout: float) -> int:
     try:
-        resp = requests.post(
+        resp = SESSION.post(
             f"{base_url}/tokenize", json={"model": model, "prompt": text}, timeout=timeout
         )
         resp.raise_for_status()
@@ -73,7 +78,7 @@ def one_request(base_url: str, model: str, prompt: str, output_len: int, timeout
     stamps: list[float] = []
     prompt_tokens = 0
     completion_tokens = 0
-    with requests.post(
+    with SESSION.post(
         f"{base_url}/v1/completions", json=payload, stream=True, timeout=timeout
     ) as resp:
         resp.raise_for_status()
