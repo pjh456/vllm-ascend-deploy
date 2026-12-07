@@ -12,6 +12,7 @@ export ASCEND_RT_VISIBLE_DEVICES="$P_NPUS"
 MAX_SEQS="$(effective P MAX_NUM_SEQS)"
 SPEC="$(effective P SPEC_TOKENS)"
 CAPTURE_MODE="$(effective P CAPTURE_MODE)"
+PREFILL_TOKENS="$(effective P PREFILL_CAPTURE_TOKENS)"
 : "${MAX_SEQS:?MAX_NUM_SEQS 未设置}" "${SPEC:?SPEC_TOKENS 未设置}" "${CAPTURE_MODE:?P_CAPTURE_MODE 未设置}"
 
 build_args P
@@ -19,7 +20,7 @@ install_extra_pip_packages P
 
 ARGS+=(
   --compilation-config
-  "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC")"
+  "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC" "$PREFILL_TOKENS")"
 )
 
 if [[ -n "${DRAFT:-}" ]]; then

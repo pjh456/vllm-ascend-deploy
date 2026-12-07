@@ -194,15 +194,39 @@ capture_sizes() {
   python3 -c "s=$spec+1; print(','.join(str(s*i) for i in range(1,$seqs+1)))"
 }
 
+# prefill 图的 token 档位：P_PREFILL_CAPTURE_TOKENS（逗号分隔，支持中文逗号）。
+# 缺省沿用 decode 风格的 (spec+1)*i 网格（旧行为）。纯 P 实例应显式给出与
+# max_num_batched_tokens 对齐的档位，例如 4096,8192,16384；否则抓出来的
+# 4..384 小图命中不了真实的 prefill chunk，等于白抓。
+prefill_capture_sizes() {
+  local seqs="${1:?max_num_seqs}" spec="${2:?spec_tokens}" configured="${3:-}"
+  if [[ -z "$configured" ]]; then
+    capture_sizes "$seqs" "$spec"
+    return 0
+  fi
+  python3 - "$configured" <<'PY'
+import sys
+
+raw = sys.argv[1].replace("，", ",")
+values = sorted({int(x) for x in raw.split(",") if x.strip()})
+if not values or values[0] <= 0:
+    raise SystemExit(f"P_PREFILL_CAPTURE_TOKENS 非法: {raw!r}")
+print(",".join(map(str, values)))
+PY
+}
+
 # 生成 V2 runner 的 compilation-config。
 #   FULL_DECODE_ONLY：只按请求数建 decode 图（PD 的 decode 不做 prefill）
 #   FULL / FULL_AND_PIECEWISE：prefill 按 token 数、decode 按请求数分别建图
 #   PIECEWISE / NONE：统一按 token 数（旧行为）
+# 第四个参数是可选的 prefill token 档位（P_PREFILL_CAPTURE_TOKENS）。
 # 旧字段 cudagraph_capture_sizes 在 V2 runner 下已弃用。
 compilation_config() {
   local mode="${1:?cudagraph_mode}" seqs="${2:?max_num_seqs}" spec="${3:?spec_tokens}"
-  local tokens requests
+  local configured="${4:-}"
+  local tokens requests prefill
   tokens="$(capture_sizes "$seqs" "$spec")"
+  prefill="$(prefill_capture_sizes "$seqs" "$spec" "$configured")"
   case "$mode" in
     FULL_DECODE_ONLY)
       requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
@@ -214,10 +238,10 @@ compilation_config() {
     *FULL*)
       requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
       printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s],"decode_cudagraph_capture_request_sizes":[%s]}' \
-        "$mode" "$tokens" "$requests"
+        "$mode" "$prefill" "$requests"
       ;;
     *)
-      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s]}' "$mode" "$tokens"
+      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s]}' "$mode" "$prefill"
       ;;
   esac
 }

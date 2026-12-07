@@ -295,16 +295,29 @@ def main() -> int:
         step = spec + 1
         seqs = int(effective_env(real, prefix, "MAX_NUM_SEQS") or 0)
         mode_name = (effective_env(real, prefix, "CAPTURE_MODE") or "").upper()
+        prefill_cfg = (effective_env(real, prefix, "PREFILL_CAPTURE_TOKENS") or "").strip()
+        prefill = (
+            f"[{prefill_cfg}]（{len([x for x in prefill_cfg.split(',') if x.strip()])} 档）"
+            if prefill_cfg
+            else f"{step}..{step * seqs}（{seqs} 档）"
+        )
         if mode_name == "FULL_DECODE_ONLY":
             return f"decode request 1..{seqs}（{seqs} 档）"
         if "FULL" in mode_name:
-            return (
-                f"prefill token {step}..{step * seqs}（{seqs} 档）；"
-                f"decode request 1..{seqs}（{seqs} 档）"
-            )
+            return f"prefill token {prefill}；decode request 1..{seqs}（{seqs} 档）"
         if mode_name and mode_name != "NONE":
-            return f"prefill token {step}..{step * seqs}（{seqs} 档）"
+            return f"prefill token {prefill}"
         return "eager（不抓图）"
+
+    for prefix in (("S",) if mode == "single" else ("P", "D")):
+        m = (effective_env(real, prefix, "CAPTURE_MODE") or "").upper()
+        if m and m not in ("NONE", "FULL_DECODE_ONLY") and "FULL" not in m:
+            if not (effective_env(real, prefix, "PREFILL_CAPTURE_TOKENS") or "").strip():
+                print(
+                    f"WARN: {prefix}_CAPTURE_MODE={m} 未设置 {prefix}_PREFILL_CAPTURE_TOKENS，"
+                    f"仍会按 (spec+1)*i 抓 4..{4 * seqs} 的小网格，真实 prefill chunk 命中不到",
+                    file=sys.stderr,
+                )
 
     print(f"mode: {mode}")
     if mode == "single":
