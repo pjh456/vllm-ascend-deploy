@@ -47,6 +47,22 @@ def localize(value: str) -> str:
     return path
 
 
+_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*$", re.I)
+
+
+def parse_size(text: str) -> int | None:
+    """解析 docker 风格的大小（384g、512m、1073741824）。"""
+    if not text:
+        return None
+    match = _SIZE_RE.match(str(text))
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2).lower()
+    scale = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[unit]
+    return int(value * scale)
+
+
 def kv_children(path: str) -> dict[str, dict]:
     """返回 KV 配置里的 connector 字典（兼容 MultiConnector 与单 connector）。"""
     if not os.path.isfile(path):
@@ -289,6 +305,24 @@ def main() -> int:
 
     if tp <= 0:
         errors.append("COMMON_TP 未设置")
+
+    if mode == "pd" and tp > 0:
+        # PreemptOffload 每个 rank 会在 /dev/shm 建 cpu_bytes_to_use_per_rank 大小的
+        # memfabric 文件；必须小于容器私有 shm_size，否则启动/运行期会因 shm 不足失败。
+        shm_size = parse_size(real.get("MMC_SHM_SIZE") or "320g")
+        for name in ("kv-p.json", "kv-d.json"):
+            child = kv_children(os.path.join(conf, name)).get("PreemptOffloadConnector") or {}
+            extra = child.get("kv_connector_extra_config") or {}
+            per_rank = parse_size(extra.get("cpu_bytes_to_use_per_rank"))
+            if not per_rank or not shm_size:
+                continue
+            need = int(per_rank * tp * 1.2)
+            if need > shm_size:
+                errors.append(
+                    f"{name} 的 PreemptOffload 需要约 {need / 1024**3:.0f}GiB shm"
+                    f"（{per_rank / 1024**3:.0f}GiB/rank × TP{tp} + 20% 余量），"
+                    f"超过 MMC_SHM_SIZE={real.get('MMC_SHM_SIZE') or '320g'}"
+                )
 
     def capture_summary(prefix: str) -> str:
         spec = int(effective_env(real, prefix, "SPEC_TOKENS") or 0)
