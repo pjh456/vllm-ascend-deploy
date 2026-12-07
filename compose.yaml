@@ -14,6 +14,10 @@ x-engine: &engine
   stop_grace_period: ${STOP_GRACE:-120s}
   cap_add:
     - IPC_LOCK
+  # 每个引擎独立的 /dev/shm。以前用共享 tmpfs 卷：PreemptOffload 每个 rank 会建
+  # 64GiB 的 memfabric 文件，进程退出不清理，两次重启就把卷写满，新实例直接起不来。
+  # shm_size 是容器私有 tmpfs，容器重建即清空，天然隔离 P/D。
+  shm_size: ${MMC_SHM_SIZE:-320g}
   ulimits:
     memlock: -1
     nofile: 1048576
@@ -34,7 +38,6 @@ x-engine: &engine
     - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
     - /etc/ascend_install.info:/etc/ascend_install.info
     - /etc/hccn.conf:/etc/hccn.conf
-    - mmc-shm:/dev/shm
 
 services:
   # ---- KV 元数据基础设施（仅 PD 模式）----
@@ -193,10 +196,3 @@ services:
       timeout: 3s
       retries: 3
 
-volumes:
-  mmc-shm:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "size=${MMC_SHM_SIZE:-820g},mode=1777"
