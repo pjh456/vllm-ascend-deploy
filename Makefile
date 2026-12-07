@@ -32,8 +32,10 @@ check: guard
 up: check
 	@$(COMPOSE) up -d --wait --wait-timeout $(UP_TIMEOUT)
 
+# -v 会删掉 mmc-shm 这个 tmpfs 卷：MemCache host_shm 的文件在进程退出后不会自己
+# 清理，残留几次就把卷撑满。full down/up 是唯一能安全清空的时机。
 down: guard
-	@$(COMPOSE) down
+	@$(COMPOSE) down --volumes
 
 logs: guard
 	@$(COMPOSE) logs -f --tail=100
