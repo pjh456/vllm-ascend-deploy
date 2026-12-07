@@ -56,13 +56,18 @@ def kv_children(path: str) -> dict[str, dict]:
     except json.JSONDecodeError:
         return {}
     name = data.get("kv_connector")
+    # MultiConnector 的顶层 kv_connector 只是包装器，真正的子 connector 在
+    # kv_connector_extra_config.connectors 里，必须展开后再做一致性校验。
+    children = data.get("kv_connector_extra_config", {}).get("connectors")
+    if isinstance(children, list):
+        return {
+            child.get("kv_connector"): child
+            for child in children
+            if isinstance(child, dict) and child.get("kv_connector")
+        }
     if name:
         return {name: data}
-    return {
-        child.get("kv_connector"): child
-        for child in data.get("kv_connector_extra_config", {}).get("connectors", [])
-        if isinstance(child, dict) and child.get("kv_connector")
-    }
+    return {}
 
 
 def config_paths(key: str, value: str) -> list[str]:
