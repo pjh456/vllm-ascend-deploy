@@ -614,6 +614,8 @@ c=32 on 快 8%）：关掉后每步慢 8~13%（SP 确实省每卡计算），但
 - `vllm-router` 0.1.17 的 Mooncake 模式要求 prefill 在 8998 提供 `/query` bootstrap，而 vllm-ascend 的 `MooncakeConnectorV1` 不提供，因此默认用 `shim/pd_proxy.py` 做 PD 编排；`router/Dockerfile` 保留给后续兼容版本
 - 单实例模式下没有 router，健康检查/端口/超时都直接落在 `single` 上；PD 专属的 `P_*` / `D_*` 配置会被忽略，`check.py` 也不会再要求它们
 - 通过 router 访问 Anthropic `/v1/messages` 的组合未在本骨架中验证，需要时请单独测试
+- **P 的 prefill 图（`P_CAPTURE_MODE=PIECEWISE`）当前不可用**：Qwen4Exp 在 vllm-ascend 基线 `1557e5b953`（vllm `0.1.dev1+g65ada0c40`）上，token 级 prefill 图会因 capture/replay 几何不一致（padded 行 vs live 行）导致 QSA/GBSA 元数据错位，输出随机话题且不可复现；`1024,2048,4096` 与 `1024..16384` 两组网格都复现。默认已改为 `NONE`。参考：vLLM #63406（引入 prefill token 图，无 e2e）、vllm-ascend #23192（同类修复仅覆盖 FULL）、#23792（PIECEWISE 内 Python-only op 不执行）
+- `enable_flashcomm1=true`（SP-MoE）在 Qwen4-35B-A3B / 8×A2 / TP4+EP4 / MTP K=3 上已验证正确；但需 `P_CAPTURE_MODE=NONE` 配合，否则会被上面的 prefill 图问题掩盖
 - 未附带 LICENSE，使用前请自行选择
 
 ## 设计取舍
