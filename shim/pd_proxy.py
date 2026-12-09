@@ -34,10 +34,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -63,6 +65,94 @@ logger = logging.getLogger("pd_proxy")
 # D 侧 KV 传输失败会把请求打回 P 重算。proxy 对所有重试复用同一个
 # request_id, 所以必须在上限处终止, 否则一次持续性失败会无限重 prefill。
 MAX_RECOMPUTE_RETRIES = int(os.getenv("PD_MAX_RECOMPUTE_RETRIES", "3"))
+
+# 输出重复（结巴）现场记录。只在命中时写一行 JSON，不影响响应。
+REPETITION_WATCH = os.getenv("PD_REPETITION_WATCH", "1") == "1"
+REPETITION_DIR = os.getenv("PD_REPETITION_DIR", "/opt/vllm/logs/repetition")
+REPETITION_STORE_PROMPT = os.getenv("PD_REPETITION_STORE_PROMPT", "0") == "1"
+_REPETITION_ALLOW = frozenset(
+    {"哈哈", "谢谢", "看看", "试试", "想想", "说说", "慢慢", "刚刚", "常常", "天天", "人人", "处处", "好好", "多多"}
+)
+
+
+def _repetitive_spans(text: str, max_len: int = 6) -> list[tuple[int, int]]:
+    """Return spans of immediately repeated units (``完整完整``, ``跟跟``)."""
+    if len(text) < 8:
+        return []
+    spans: list[tuple[int, int]] = []
+    for length in range(1, max_len + 1):
+        for match in re.finditer(r"(.{%d})\1" % length, text):
+            unit = match.group(1)
+            if not unit.strip() or unit in _REPETITION_ALLOW or unit * 2 in _REPETITION_ALLOW:
+                continue
+            if all(ch in "0123456789.%-_=+*/\\|" for ch in unit):
+                continue
+            start, end = match.span()
+            if any(start < other_end and other_start < end for other_start, other_end in spans):
+                continue
+            spans.append((start, end))
+    return spans
+
+
+def _maybe_record_repetition(
+    request_id: str,
+    req_data: dict,
+    generated: str,
+    completion_tokens: int,
+    retry_count: int,
+    reported_cached: int,
+) -> None:
+    if not REPETITION_WATCH or len(generated) < 40:
+        return
+    spans = _repetitive_spans(generated)
+    # One duplicated multi-char unit can be legitimate; require two hits or a
+    # long (>=3 char) unit repeated back to back.
+    if len(spans) < 2 and not any(end - start >= 6 for start, end in spans):
+        return
+    try:
+        prompt = req_data.get("prompt")
+        if prompt is None:
+            prompt = req_data.get("messages")
+        prompt_text = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
+        record = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "request_id": request_id,
+            "model": req_data.get("model"),
+            "prompt_chars": len(prompt_text),
+            "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8", "ignore")).hexdigest(),
+            "prompt_head": prompt_text[:256],
+            "prompt_tail": prompt_text[-256:],
+            "max_tokens": req_data.get("max_tokens"),
+            "temperature": req_data.get("temperature"),
+            "top_p": req_data.get("top_p"),
+            "top_k": req_data.get("top_k"),
+            "repetition_penalty": req_data.get("repetition_penalty"),
+            "output_chars": len(generated),
+            "completion_tokens": completion_tokens,
+            "recompute_retries": retry_count,
+            "reported_cached_tokens": reported_cached,
+            "span_count": len(spans),
+            "spans": [[s, e, generated[s:e]] for s, e in spans[:8]],
+            "output_head": generated[:512],
+            "output_tail": generated[-512:],
+        }
+        if REPETITION_STORE_PROMPT:
+            record["prompt"] = prompt_text
+            record["output"] = generated[:8192]
+        os.makedirs(REPETITION_DIR, exist_ok=True)
+        path = os.path.join(REPETITION_DIR, "events.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        logger.warning(
+            "req=%s repetition detected: spans=%d retries=%d chars=%d -> %s",
+            request_id,
+            len(spans),
+            retry_count,
+            len(generated),
+            path,
+        )
+    except Exception:
+        logger.exception("repetition recorder failed for req=%s", request_id)
 
 
 def recompute_max_tokens(origin_max_tokens: int, completion_tokens: int, retry_count: int) -> int:
@@ -726,6 +816,9 @@ async def handle_pd(api: str, request: Request):
                 logger.exception("req=%s decode stream error", request_id)
             finally:
                 release()
+                _maybe_record_repetition(
+                    request_id, req_data, generated_token, completion_tokens, retry_count, reported_cached
+                )
                 logger.info(
                     "req=%s api=%s done: stream=%s tokens=%d retries=%d reported_cached=%d elapsed=%.2fs",
                     request_id,
