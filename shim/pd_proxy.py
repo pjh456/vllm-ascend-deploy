@@ -60,6 +60,24 @@ except ImportError:
 
 logger = logging.getLogger("pd_proxy")
 
+# D 侧 KV 传输失败会把请求打回 P 重算。proxy 对所有重试复用同一个
+# request_id, 所以必须在上限处终止, 否则一次持续性失败会无限重 prefill。
+MAX_RECOMPUTE_RETRIES = int(os.getenv("PD_MAX_RECOMPUTE_RETRIES", "3"))
+
+
+def recompute_max_tokens(origin_max_tokens: int, completion_tokens: int, retry_count: int) -> int:
+    """重算后剩余的 output 预算; 晚到的重算可能已超过原预算, 必须钳到 >=1."""
+    return max(1, origin_max_tokens - completion_tokens + retry_count)
+
+
+def recompute_retry_budget(
+    origin_max_tokens: int, completion_tokens: int, retry_count: int
+) -> int | None:
+    """返回本轮重算的 max_tokens; 超过重试上限时返回 None (调用方终止)."""
+    if retry_count > MAX_RECOMPUTE_RETRIES:
+        return None
+    return recompute_max_tokens(origin_max_tokens, completion_tokens, retry_count)
+
 
 # ---------------------------------------------------------------------------
 # 参数 / 日志
@@ -636,6 +654,29 @@ async def handle_pd(api: str, request: Request):
                             # 不变量 4: D 侧 KV 传输失败改本地重算, 拼回已生成 token 重跑
                             recomputed = True
                             retry_count += 1
+                            budget = recompute_retry_budget(
+                                origin_max_tokens, completion_tokens, retry_count
+                            )
+                            if budget is None:
+                                logger.error(
+                                    "req=%s recompute retry limit %d hit; terminating",
+                                    request_id,
+                                    MAX_RECOMPUTE_RETRIES,
+                                )
+                                yield encode_response_chunk(
+                                    {
+                                        "error": {
+                                            "message": (
+                                                "KV recompute retry limit "
+                                                f"({MAX_RECOMPUTE_RETRIES}) exceeded"
+                                            ),
+                                            "type": "recompute_retry_exhausted",
+                                            "code": "recompute_retry_exhausted",
+                                        }
+                                    },
+                                    is_sse,
+                                )
+                                return
                             if chat_flag:
                                 messages = req_data["messages"]
                                 messages[0]["content"] = (
@@ -646,7 +687,14 @@ async def handle_pd(api: str, request: Request):
                                 )
                             else:
                                 req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                            req_data["max_tokens"] = budget
+                            logger.info(
+                                "req=%s recompute retry %d: completion_tokens=%d, max_tokens=%d",
+                                request_id,
+                                retry_count,
+                                completion_tokens,
+                                req_data["max_tokens"],
+                            )
                             resp = await send_prefill_request(api, req_data, request_id)
                             resp_json = resp.json()
                             kvtp = resp_json.get("kv_transfer_params", {})
