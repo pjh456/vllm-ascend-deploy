@@ -21,3 +21,6 @@ __pycache__/
 
 # 性能诊断产物
 perf-reports/
+
+# orchestration scratch
+.orchestration/
