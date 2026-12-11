@@ -1,0 +1,133 @@
+# 配置参考
+
+本文档描述 vLLM Ascend 单机部署骨架的配置体系。部署流程与架构说明请参阅 [README](../README.md)。
+
+## 三层环境变量
+
+`compose.yaml` 按顺序向引擎服务注入三个环境文件，后者覆盖前者：
+
+| 文件 | 内容 | 是否提交 |
+|---|---|---|
+| `env/common.env` | 与加速器无关的通用变量（`OMP_*`、`PYTHONHASHSEED`） | 是 |
+| `hosts/<host>/runtime.env` | 加速器/镜像相关变量（`HCCL_*`、`ASCEND_*`、`PYTORCH_NPU_ALLOC_CONF`） | 否 |
+| `hosts/<host>/.env` | IP、网卡、端口、模型路径、引擎参数、KV 连接器 | 否 |
+
+`HCCL_IF_IP`、`GLOO_SOCKET_IFNAME`、`TP_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME` 由 `BIND_IP` 与 `NIC` 在 `engine/common.sh` 中派生，无需重复配置。
+
+## 参数命名约定
+
+`engine/build_args.sh` 将环境变量转换为 CLI 参数：
+
+| 写法 | 结果 |
+|---|---|
+| `COMMON_MAX_MODEL_LEN=262144` | `--max-model-len 262144`（P/D/单实例共享） |
+| `P_GPU_MEMORY_UTILIZATION=0.85` | `--gpu-memory-utilization 0.85`（仅 prefill） |
+| `D_MAX_NUM_BATCHED_TOKENS=1536` | `--max-num-batched-tokens 1536`（仅 decode） |
+| `S_PORT=8080` | `--port 8080`（仅单实例，同时为对外端口） |
+| `COMMON_ENABLE_PREFIX_CACHING=true` | `--enable-prefix-caching`（布尔 flag） |
+| `COMMON_ENABLE_PREFIX_CACHING=false` | 不添加该参数 |
+| `P_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/<host>/kv-p.json` | 参数值从 JSON 文件读取 |
+| `S_ENGRAM_CONFIG=@/opt/vllm/hosts/<host>/engram.json` | 读取为 `--engram-config '<json>'` |
+| `S_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/<host>/kv-single.json` | 读取为 `--kv-transfer-config '<json>'` |
+| `EXTRA_PIP_PACKAGES=xlite==0.2.0rc5` | 启动前安装到缓存目录，不生成 CLI 参数 |
+
+规则：
+
+- 变量名转为小写，下划线转为连字符。
+- `P_` / `D_` / `S_` 同名键覆盖 `COMMON_` 键。
+- 不以上述前缀开头的变量仅作为配置，不生成参数。
+- 无法通过名称推导的参数需要显式映射：`TP`、`SERVED_NAME`、`PREFIX_RETENTION`、`TOOL_PARSER`、`CHAT_TEMPLATE_KWARGS`、`MODEL_LOADER_CONFIG`、`ENABLE_EP`。
+- `NPUS`、`CAPTURE_MODE`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`EXTRA_PIP_PACKAGES` 仅供脚本使用，不生成参数。
+- `compilation-config` 由脚本生成（V2 runner 新字段）：prefill 使用 token 网格 `MAX_NUM_SEQS × (SPEC_TOKENS + 1)`，decode 的 FULL 图使用请求数网格 `1..MAX_NUM_SEQS`；不再手写已弃用的 `cudagraph_capture_sizes`。
+- 单实例模式下 `S_*` 覆盖 `COMMON_*`，例如 `S_MAX_NUM_SEQS` 覆盖 `COMMON_MAX_NUM_SEQS`。
+
+建议在启动前使用 `make args` 预览拼装结果。无法识别的变量会作为 `--flag` 传给 vLLM 并导致启动报错。
+
+## 路径约定
+
+- `MODEL_ROOT` 原样挂载到容器内同名路径，`MODEL` 与 `DRAFT` 必须位于其下。
+- 仓库以只读方式挂载到容器内 `/opt/vllm`，因此 `@` 参数应写成 `/opt/vllm/hosts/<host>/...`。
+- `check.py` 会将容器内 `/opt/vllm/...` 映射回仓库根目录进行存在性校验。
+
+## 切换 vLLM / vllm-ascend 源码分支
+
+当镜像内 `/vllm-workspace/vllm-ascend` 的 commit 与目标分支不一致时，可在 `runtime.env` 中配置：
+
+```bash
+VLLM_ASCEND_REPO=https://github.com/YOUR_ACCOUNT/vllm-ascend.git
+VLLM_ASCEND_BRANCH=deploy/YOUR_BRANCH
+VLLM_ASCEND_FETCH_PROXY=http://YOUR_PROXY:PORT
+```
+
+容器启动时会先执行 `git fetch` 与 `checkout`，再 `exec vllm`；未设置时直接使用镜像自带版本。镜像版本与分支不一致的典型症状是 DFlash2 / aclgraph 相关的 `Forward context is not set` 断言。
+
+固定必须生效的补丁分支时，增加 `VLLM_ASCEND_PIN_REQUIRED=1`，fetch 失败将直接退出，避免静默回退到镜像版本。
+
+vLLM 自身支持相同机制，用于验证上游 PR 或本地补丁。镜像内 `/vllm-workspace/vllm` 为 editable install，`__editable__.vllm-0.33.0+empty.pth` 指向该目录，更换源码后无需重新执行 `pip install`：
+
+```bash
+VLLM_REPO=https://github.com/YOUR_ACCOUNT/vllm.git
+VLLM_BRANCH=fix/YOUR_BRANCH
+VLLM_FETCH_PROXY=http://YOUR_PROXY:PORT
+```
+
+启动日志会打印 `[vllm] pinned to <branch> @ <sha> (image: <sha>)`。使用前需注意：
+
+- **仅替换 Python 源码。** `csrc/` 与 `vllm/vllm_flash_attn/` 的编译产物由镜像按自带 commit 预编译。若分支修改了这些目录，启动脚本会输出 `WARN: branch differs from the image build ...`，此时必须重建镜像，否则可能出现 import 失败或 kernel 不匹配。
+- 镜像内 vLLM 为 shallow clone，脚本使用 `--depth=1` 获取目标分支，不会将完整历史拉入容器。
+- 分支的 `pyproject.toml` 版本号不会更新安装元数据（仍为 `0.33.0+empty`）。`vllm_version_is(...)` 等版本判断读取包版本，必要时需通过其他证据确认实际 commit。
+- vLLM 应先于 vllm-ascend 切换，两者版本需匹配。vllm-ascend 的 `main` 同时兼容 vLLM main 与 `v0.33.0` tag，切换到其他上游基线时，插件未覆盖的接口可能报错。
+- 容器内访问 GitHub 可能被拦截（典型错误为 `OpenSSL SSL_read: SSL_ERROR_SYSCALL`），此时需配置 `VLLM_FETCH_PROXY`（可与 `VLLM_ASCEND_FETCH_PROXY` 相同）。
+- fetch 失败默认静默回退到镜像版本。验证分支时建议设置 `VLLM_PIN_REQUIRED=1`（vllm-ascend 对应 `VLLM_ASCEND_PIN_REQUIRED=1`），拉取失败时直接退出。
+
+## 额外 Python 包
+
+镜像中不存在、但运行时需要导入的包，可在 `hosts/<host>/runtime.env` 中按 P/D/S 前缀配置，无需重建镜像：
+
+```bash
+# P/D/S 共享
+EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
+# 仅对 decode 生效（覆盖 COMMON_ 与全局）；prefill 使用 P_，单实例使用 S_
+# D_EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
+```
+
+容器启动时会在 `exec vllm` 之前将包安装到 `/root/.cache/vllm-ascend/pip/<hash>`（宿主机路径为 `${CACHE_ROOT}/vllm-ascend/pip/<hash>`），并将该目录前置到 `PYTHONPATH`：
+
+- 目录名由 Python 版本、包规格与 `EXTRA_PIP_ARGS` 的哈希生成。相同规格只安装一次，容器重建或重启时直接复用。pip 自身下载缓存不再保留（`--no-cache-dir`），避免与 `CACHE_ROOT` 的权限和生命周期管理冲突。
+- 默认使用 `--no-deps`。镜像已提供完整的 vLLM 环境，该选项可避免 pip 重复安装 `torch`、`numpy` 等依赖。若包依赖不在镜像中，需将依赖一并写入列表，或改用自建镜像。
+- 内网源通过 `PIP_INDEX_URL`、`PIP_EXTRA_INDEX_URL`、`PIP_TRUSTED_HOST` 配置；需要代理时同时设置 `HTTP_PROXY` 与 `HTTPS_PROXY`。需要修改 pip 行为时设置 `EXTRA_PIP_ARGS`（会替换默认的 `--no-deps`）。
+- `make args` 仅打印 `[pip] DRY_RUN: would install: ...`，不会实际安装；首次 `make up` 时才执行安装。P/D 同时启动时使用临时目录与原子 rename，避免并发安装产生不完整目录。
+- 包版本应与 vllm-ascend 分支的 requirements 对齐。更换镜像后若出现 ABI 不匹配，可删除 `${CACHE_ROOT}/vllm-ascend/pip` 或更换包规格。
+- 无外网环境可将 wheel 放入 `hosts/<host>/`（仓库以只读方式挂载到 `/opt/vllm`），并将 `EXTRA_PIP_PACKAGES` 写为容器内路径，例如 `/opt/vllm/hosts/<host>/xlite-0.2.0rc5-cp312-cp312-manylinux2014_aarch64.whl`。
+
+## additional-config 叠加
+
+`P_/D_/S_ADDITIONAL_CONFIG` 支持单个 `@file`，也支持逗号分隔的多个 JSON 文件。多个文件按顺序进行深层合并：对象递归合并，数组与标量由后者覆盖前者。
+
+```bash
+P_ADDITIONAL_CONFIG=@/opt/vllm/hosts/<host>/p-additional.json,@/opt/vllm/hosts/<host>/xlite.json
+```
+
+可将实验特性配置单独放在 `xlite.json` 中，无需修改基础模板。`make init` 会生成默认关闭的 `hosts/<host>/xlite.json`；启用时将 `enabled` 改为 `true`，并将路径接入对应的 `*_ADDITIONAL_CONFIG`。以 XliteGraph 为例：
+
+```json
+{
+  "xlite_graph_config": {
+    "enabled": true,
+    "full_mode": false
+  }
+}
+```
+
+`full_mode=false` 表示 decode-only，为默认推荐值。`full_mode=true` 时 vllm-ascend 会关闭 ACLGraph，文档建议同时添加 `--enforce-eager`（配置投机解码时按对应文档处理）。Xlite 支持的模型、`block_size` 与并发约束参见 vllm-ascend 的 `graph_mode` 文档。
+
+Xlite 适配器按模型 `config.json` 的 `architectures` 注册。启用前需确认目标架构在支持列表中，否则建模型时报 `... not supported!`。
+
+## KV 连接器选择
+
+PD 模式建议使用 `MooncakeConnectorV2`（`kv-p.json` / `kv-d.json` 的第一个子连接器）：
+
+- V2 默认使用 pull 模式（`use_layerwise=false`）。启动日志会打印 `MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer` 与 `Using LBHNC KV cache layout`；decode 仍可使用 `FULL_DECODE_ONLY`。
+- 端口分配：worker 握手占用 `[kv_port, kv_port + TP×DP×PP×PCP)`，另有一个 scheduler control port（`kv_port + max_device_id + dp_index`）。TP4 时 P 为 `28000-28004`，D 为 `28100-28104`。
+- V1 在 hybrid + DFlash2（draft 为 sliding-window 组）以及长 prompt 场景下可能触发 `Insufficient remote KV blocks for PD transfer`，新部署建议直接使用 V2。
+- 切换连接器会改变 KV 物理布局，必须从空池开始。`make down` 会删除 `/dev/shm` 中的 memcache 段，不应复用旧池对象。

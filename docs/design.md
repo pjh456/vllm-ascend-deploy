@@ -1,0 +1,23 @@
+# 已知限制与设计取舍
+
+本文档记录部署骨架的适用范围、已知限制与设计决策。部署与配置说明请参阅 [README](../README.md)。
+
+## 已知限制
+
+- 覆盖单机 1P1D 与单机单实例，不涉及多机调度与 Kubernetes。
+- 面向 Ascend（`--quantization ascend`、`davinci*`、HCCL、Mooncake/AscendStore），不是跨加速器的通用部署方案。
+- `vllm-router` 0.1.17 的 Mooncake 模式要求 prefill 在 8998 提供 `/query` bootstrap，而 vllm-ascend 的 `MooncakeConnectorV1` 不提供该接口。因此默认使用 `shim/pd_proxy.py` 进行 PD 编排；`router/Dockerfile` 保留给后续兼容版本。
+- 单实例模式不启动 router，健康检查、端口与超时均直接作用于 `single`；PD 专用的 `P_*` / `D_*` 配置会被忽略，`check.py` 也不会要求这些配置。
+- 通过 router 访问 Anthropic `/v1/messages` 的组合尚未在本骨架中验证，需要时请单独测试。
+- 在部分 vllm-ascend 基线上，Qwen4Exp 的 token 级 prefill 图（`P_CAPTURE_MODE=PIECEWISE`）存在 capture/replay 几何不一致问题，可能导致 QSA/GBSA 元数据错位与输出异常。默认已改为 `P_CAPTURE_MODE=NONE`；如需启用，应在目标镜像上单独验证。
+- `enable_flashcomm1=true`（SP-MoE）已在 Qwen4-35B-A3B / 8×A2 / TP4+EP4 / MTP K=3 上验证，但需配合 `P_CAPTURE_MODE=NONE`，否则可能被上述 prefill 图问题掩盖。
+- 项目使用 MIT License，详见 `LICENSE`。
+
+## 设计取舍
+
+- **一个进程一个容器**：避免 shell supervisor 吞掉信号、退出码不可见以及重启策略失控。
+- **参数来自环境变量**：新增 vLLM 参数只需修改 `.env`，无需改动脚本；仅无法推导的参数进入映射表。
+- **真实配置不进入 Git**：仓库仅保留模板与逻辑，避免将地址、路径与密钥写入公开历史。
+- **不进行跨硬件抽象**：设备节点、连接器与镜像本身具有平台特性，过度抽象会增加排错难度。
+- **PD 编排使用 shim 而非 vllm-router**：后者的 Mooncake 实现与 vllm-ascend 连接器不兼容；shim 直接使用 prefill 响应中的 `kv_transfer_params`，行为可预测。
+- **单实例与 PD 共用一套编排**：通过 compose profile 切换，避免维护两份 compose；参数仍遵循 `COMMON_` / `S_` 约定，单实例无需额外的启动脚本分支。

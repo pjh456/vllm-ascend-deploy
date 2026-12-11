@@ -1,0 +1,18 @@
+# 故障排查
+
+本文档汇总常见故障与排查方向。部署与配置说明请参阅 [README](../README.md)。
+
+| 现象 | 排查方向 |
+|---|---|
+| `make check` 报端口重复 | PD 模式检查 `P_PORT` / `D_PORT` / `ROUTER_PORT` / `METRICS_PORT`；单实例检查 `S_PORT` |
+| 容器启动但 `/health` 一直不通 | 执行 `make logs`；检查模型路径、显存利用率与 capture 配置 |
+| router 未启动 | router 依赖两个引擎 healthy；先检查 `make ps` 与引擎日志 |
+| 单实例启动后内存大幅上涨 | Engram/PLE 处于 CPU offload，该 w4a8 checkpoint 的 BF16 表约 95.4 GiB，宿主内存至少 128 GB；使用 `free -h` 确认未触发 OOM |
+| 单实例报 `SPEC_METHOD=dflash 需要 DRAFT` | 使用模型自带 MTP 时改为 `SPEC_METHOD=qwen3_5_mtp`，并将 `DRAFT` 置空 |
+| 单实例 KV 池未生效 | 确认 `S_KV_TRANSFER_CONFIG` 非空、`kv-meta` 健康、`mmc-local.conf` 的 `world_size` ≥ TP |
+| decode 的池命中率始终为 0 | 确认 `mmc-shm` 同时挂载到 P/D，且 `kv-meta` 只有一份 |
+| `docker compose config` 报项目名非法 | 主机名包含点号时使用 Makefile 封装，不要手动指定 `-p` |
+| 长 prompt 并发上不去 | 检查 decode 的 `vllm:kv_cache_usage_perc` 与 `request_queue_time_seconds` |
+| 启动正常，首条长请求报 `aclnnQsaUnionInputs ... not in libopapi.so` | A2 镜像缺少 Union GBSA 算子：在 additional-config 中设置 `"enable_qsa_union_prefill": false`，并使用包含对应修复的 vllm-ascend 分支 |
+| 引擎日志反复出现 `Trying to connect to 127.0.0.1:6000 ... errno:111` / `[RECOVER] attempt N/5` | KV 池的 MemCache config store 未运行：通常是 `down` 后仅用 `up-service --no-deps` 重建引擎，`kv-meta` 未恢复。使用 `make up HOST=...` 拉起完整栈 |
+| 首次请求 TTFT 为 1–2 分钟，之后恢复正常 | 引擎的 JIT 与建图尚未预热，先执行 `make perf HOST=... ARGS=warmup` |

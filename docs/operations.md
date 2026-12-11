@@ -1,0 +1,65 @@
+# 运行与维护
+
+本文档描述服务的启动/关闭语义、关键运行约束与推送前检查。部署流程请参阅 [README](../README.md)。
+
+## 启动与关闭语义
+
+- 引擎服务（prefill / decode / single）使用 `restart: "no"`，崩溃后停止，不会无限重启；需要开机自启时使用 `systemd/vllm-stack@.service`。
+- 基础设施与 router 使用 `restart: unless-stopped`，可在秒级启动并独立重启。单实例模式不启动 router 与 Mooncake master；启用 KV 池时仍启动 `kv-meta`。
+- 引擎脚本以 `exec vllm serve ...` 结尾，容器 `PID 1` 即 vLLM，`docker stop` 的信号直接发送给该进程。
+- `stop_grace_period` 不应小于 vLLM 的退出时间，默认 120 秒。
+- 健康检查：
+  - `prefill` / `decode`：`curl 127.0.0.1:<port>/health`
+  - `single`：`curl 127.0.0.1:${S_PORT}/health`
+  - `start_interval: 2s`：端口就绪后立即转为健康，`start_period` 仅作为告警上限。
+  - `router` 通过 `depends_on: condition: service_healthy` 等待两个引擎。
+
+## 关键约束
+
+1. **KV 池依赖共享的 `/dev/shm`**
+   `compose.yaml` 声明 tmpfs 卷 `mmc-shm`，同时挂载到 prefill 与 decode 的 `/dev/shm`。若 P/D 使用独立的 `/dev/shm`，decode 无法命中 prefill 写入池中的 segment。池大小等于 rank 数 × `mmc-local.conf` 中的 `dram.size`，`MMC_SHM_SIZE` 需留出余量。单实例启用 KV 池时同理：8 卡 TP8 即 8 × `dram.size`。
+
+2. **设备节点按服务划分**
+   `hosts/<host>/host.yaml` 仅包含列表型硬件差异（`/dev/davinci*` 等）。prefill 与 decode 分别映射各自的卡，二者均保留 `davinci_manager`、`devmm_svm`、`hisi_hdc`；单实例模式使用同一文件中的 `single:` 映射全部 8 卡。
+   映射子集时，`P_NPUS` / `D_NPUS` / `S_NPUS` 必须填写**容器内逻辑编号**（通常为 `0,1,2,3` 或 `0..7`），物理卡由 `devices:` 决定。填写物理编号会导致 `ASCEND_RT_VISIBLE_DEVICES ... invalid / aclInit 107001`。
+
+3. **单机使用 `network_mode: host`**
+   容器直接使用宿主网络，端口不能重复；监听地址由 `BIND_IP` 决定。
+
+4. **router 与 KV 连接器**
+   使用 `--kv-connector mooncake` 时，`--prefill <url> <port>` 的第二个参数为 bootstrap 端口。部分传输后端（例如 memfabric）握手语义不同，可将其设为 `none`，使 router 直接使用 prefill 响应中的 `kv_transfer_params`。
+
+5. **不要提交真实配置**
+   `hosts/*`、`versions.env`、`*.secret.env` 已在 `.gitignore` 中。`git add -f` 会绕过忽略规则，应避免误用。
+
+6. **单实例的 Engram/PLE 占用宿主内存**
+   Qwen3.8-Flash-Next 的 51B n-gram 表在该 w4a8 checkpoint 中为 BF16，约 95.4 GiB，通过 `--engram-config '{"cpu_offload":true}'` 放在宿主内存。机器至少需预留 95.4 GiB 加运行余量（建议 128 GB 以上）。`/dev/shm` 与宿主内存是独立的资源，不应相互挤占。单实例启动后 CPU 内存明显上涨属于正常现象。
+
+7. **static kernel 编译缓存必须挂载**
+   `torch_npu` 将 static kernel 的 dump/编译产物与 `static_kernel_cache` 放在 `<cwd>/static_kernel_compile_outputs`。容器默认 cwd 为 `/workspace`，未挂载时每次 `down/up` 都会重新编译。`compose.yaml` 固定 `working_dir: /workspace`，并将 `${STATIC_KERNEL_CACHE_DIR:-${CACHE_ROOT}/static-kernel}` 挂载到该路径；在相同 CANN、设备与算子图下，重启会直接复用缓存 run 包。更换镜像/CANN 版本或算子图变化导致 cache key 变化时会自动 miss；需要强制重编时清空该目录。
+   Super kernel 不单独落盘，它与 static kernel 属于同一次 `op_compiler` 调用（`--enable_super_kernel`），产物位于同一 `result_root`，配置也参与 cache key。因此同一挂载同时覆盖两者。只写 `enable_static_kernel=true` 而不写 `enable_super_kernel` 时，vllm-ascend 默认也会打开 super kernel；需显式写 `false` 才能保持关闭。
+
+8. **`/dev/shm` 必须为 P/D 共享卷，不能使用 `shm_size` 隔离**
+   MemCache 的 `host_shm` 协议让 decode 的 rank 直接 mmap prefill rank0 创建的 `/dev/shm/memfabric_hybrid_0`；按容器隔离会报 `Imported shm file not ready ... /dev/shm/memfabric_hybrid_0`。此外，PreemptOffload 每个 rank 会创建 `cpu_bytes_to_use_per_rank` 大小的文件，进程退出时不会 unlink，多次重启可能写满卷。因此 `make down` 使用 `docker compose down --volumes` 连带删除该 tmpfs 卷；配置变更应执行完整的 down/up，避免长期只重启单个引擎。
+
+9. **其他热启动缓存**
+   `${CACHE_ROOT}` 已挂载到 `/root/.cache`，vLLM 的 graph compile cache（`vllm/torch_compile_cache`）、`torch_extensions`、HuggingFace 等均在此复用。`engine/common.sh` 还将两个默认位于挂载点之外的缓存重定向到该目录：
+   - `TRITON_CACHE_DIR`：默认 `~/.triton/cache`（Qwen4 线性注意力等自定义 kernel 会写入），改为 `/root/.cache/triton`。
+   - `TIKTOKEN_CACHE_DIR`：默认 `/tmp/data-gym-cache`（tokenizer BPE），改为 `/root/.cache/tiktoken`。
+
+   `/workspace/runtime` 与 `/workspace/static_kernel_install` 属于运行期状态或已安装 kernel，不是可复用缓存，不应挂载。`VLLM_RPC_BASE_PATH`、`vllm_dist_*` 等进程间 IPC 也不应持久化。
+
+## 推送前检查
+
+```bash
+# 1. 确认没有主机配置被跟踪
+git ls-files | grep -E '^hosts/[^/]+/' && echo "存在被跟踪的主机配置"
+
+# 2. 扫描可能的敏感信息（按需补充关键字）
+git grep -nE '([0-9]{1,3}\.){3}[0-9]{1,3}|/home/|/data/|secret|password' -- . ':!README.md'
+
+# 3. 确认 versions.env 未被跟踪
+git ls-files | grep -x versions.env && echo "versions.env 被跟踪"
+```
+
+若敏感信息已进入历史提交，仅删除文件不足以清除，需要改写历史后再推送。
