@@ -1,6 +1,32 @@
 # 运行与维护
 
-本文档描述服务的启动/关闭语义、关键运行约束与推送前检查。部署流程请参阅 [README](../README.md)。
+本文档描述部署前置条件、常用命令、启动/关闭语义、关键运行约束与推送前检查。部署流程请参阅 [README](../README.md)。
+
+## 前置条件
+
+- 单机 Ascend 910B（8 卡），CANN 与 driver 已正确安装，`npu-smi info` 输出正常。
+- Docker Engine 与 Compose v2.20+（需要 `start_interval` 与 `depends_on: service_healthy`）。
+- vLLM Ascend 镜像，版本记录在 `versions.env`。
+- 模型权重；使用投机解码时还需对应的 draft 模型。
+
+## 常用命令
+
+| 命令 | 作用 |
+|---|---|
+| `make init HOST=node1 [MODE=single]` | 从 `*.example` 生成 `hosts/<host>/` 与 `versions.env` |
+| `make check HOST=node1` | 校验路径、端口、JSON、TP/world_size 一致性与 `compose config`（按 `STACK_MODE`） |
+| `make args HOST=node1 [SERVICE=decode]` | 以 `DRY_RUN=1` 打印最终参数；单实例模式默认打印 `single` |
+| `make up HOST=node1` | 执行 `check` 后按 `STACK_MODE` 启动对应 profile，并等待健康检查 |
+| `make down HOST=node1` | 停止并移除容器，同时删除 `mmc-shm` 卷 |
+| `make logs HOST=node1` | 跟踪日志 |
+| `make ps HOST=node1` | 查看状态 |
+| `make up-service HOST=node1 SERVICE=router` | 仅重建单个服务，不处理依赖服务 |
+| `make restart-service HOST=node1 SERVICE=router` | 仅重启单个服务，不重新读取配置 |
+| `make router HOST=node1` | 重建 router 服务 |
+| `make perf HOST=node1 ARGS="bench\|profile\|collect\|logstats ..."` | 性能诊断：指标采集、trace、现场取证 |
+| `make install-unit` | 渲染并安装 systemd 单元（需要 sudo） |
+
+`HOST` 可以包含点号（例如 `1.2`），Makefile 会自动将项目名转换为合法形式（`vllm-1-2`）。
 
 ## 启动与关闭语义
 
