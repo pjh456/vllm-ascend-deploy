@@ -68,7 +68,7 @@ MAX_RECOMPUTE_RETRIES = int(os.getenv("PD_MAX_RECOMPUTE_RETRIES", "3"))
 
 # 输出重复（结巴）现场记录。只在命中时写一行 JSON，不影响响应。
 REPETITION_WATCH = os.getenv("PD_REPETITION_WATCH", "1") == "1"
-REPETITION_DIR = os.getenv("PD_REPETITION_DIR", "/opt/vllm/logs/repetition")
+REPETITION_DIR = os.getenv("PD_REPETITION_DIR", "/tmp/pd_repetition")
 REPETITION_STORE_PROMPT = os.getenv("PD_REPETITION_STORE_PROMPT", "0") == "1"
 _REPETITION_ALLOW = frozenset(
     {"哈哈", "谢谢", "看看", "试试", "想想", "说说", "慢慢", "刚刚", "常常", "天天", "人人", "处处", "好好", "多多"}
@@ -152,7 +152,13 @@ def _maybe_record_repetition(
             path,
         )
     except Exception:
-        logger.exception("repetition recorder failed for req=%s", request_id)
+        # The deploy mount is read-only for the router; stdout keeps the record
+        # in docker logs so a rare event is still recoverable.
+        try:
+            fallback = locals().get("record", {"request_id": request_id, "spans": spans})
+            logger.warning("repetition record req=%s %s", request_id, json.dumps(fallback, ensure_ascii=False))
+        finally:
+            logger.exception("repetition recorder failed for req=%s", request_id)
 
 
 def recompute_max_tokens(origin_max_tokens: int, completion_tokens: int, retry_count: int) -> int:
@@ -184,6 +190,9 @@ class Args:
     decoder_port: int = 8200
     max_retries: int = 3
     retry_delay: float = 0.001
+    # Prefill retries must wait out an in-flight KV publication (-3007
+    # UNLOCKED). Decode transport retries keep the fast delay.
+    prefill_retry_delay: float = 0.001
     backend_check_interval: float = 15.0
     log_level: str = "INFO"
 
@@ -201,6 +210,7 @@ def parse_args() -> Args:
     p.add_argument("--decoder-port", type=int, default=8200)
     p.add_argument("--max-retries", type=int, default=3)
     p.add_argument("--retry-delay", type=float, default=0.001)
+    p.add_argument("--prefill-retry-delay", type=float, default=0.001)
     p.add_argument(
         "--backend-check-interval",
         type=float,
@@ -500,7 +510,7 @@ async def send_prefill_request(api: str, req_data: dict, request_id: str) -> htt
             if attempt == max_attempts:
                 raise
             logger.warning("req=%s prefill attempt %d failed: %s", request_id, attempt, exc)
-        await asyncio.sleep(args.retry_delay * (2 ** (attempt - 1)))
+        await asyncio.sleep(max(args.prefill_retry_delay, args.retry_delay) * (2 ** (attempt - 1)))
 
 
 async def stream_decode_response(
