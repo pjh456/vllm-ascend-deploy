@@ -46,9 +46,12 @@ pin_git_source() {
   fi
 
   local ok=0 attempt
+  local fetch_timeout="${GIT_FETCH_TIMEOUT_S:-60}"
   for attempt in 1 2 3 4 5; do
+    echo "[$label] fetch attempt ${attempt}/5 (branch=${branch}, timeout=${fetch_timeout}s)"
     if GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
        https_proxy="$proxy" http_proxy="$proxy" \
+       timeout --signal=TERM --kill-after=10 "$fetch_timeout" \
        git -C "$dir" fetch --no-tags "${depth[@]}" "$repo" "$branch"; then
       ok=1
       break
