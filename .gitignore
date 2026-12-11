@@ -1,9 +1,5 @@
-# 真实主机配置（由 make init 生成，不进仓库）
-hosts/*/.env
-hosts/*/runtime.env
-hosts/*/host.yaml
-hosts/*/*.json
-hosts/*/*.conf
+# 主机配置（由 make init 生成，仓库只保留 hosts/*.example）
+hosts/*/
 
 # 版本锁（由 versions.env.example 复制生成）
 versions.env
@@ -15,6 +11,8 @@ versions.env
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 
 # 临时/日志
 *.log
