@@ -99,8 +99,8 @@ services:
       - hosts/${HOST_ID}/.env
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${P_PORT}/health >/dev/null || exit 1"]
-      interval: 5s
-      start_interval: 2s
+      interval: ${HEALTH_INTERVAL:-15s}
+      start_interval: ${HEALTH_START_INTERVAL:-10s}
       timeout: 3s
       retries: 3
       start_period: ${HEALTH_MAX_WAIT:-30m}
@@ -120,8 +120,8 @@ services:
       - hosts/${HOST_ID}/.env
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${D_PORT}/health >/dev/null || exit 1"]
-      interval: 5s
-      start_interval: 2s
+      interval: ${HEALTH_INTERVAL:-15s}
+      start_interval: ${HEALTH_START_INTERVAL:-10s}
       timeout: 3s
       retries: 3
       start_period: ${HEALTH_MAX_WAIT:-30m}
@@ -142,8 +142,8 @@ services:
       - hosts/${HOST_ID}/.env
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${S_PORT:-8088}/health >/dev/null || exit 1"]
-      interval: 5s
-      start_interval: 2s
+      interval: ${HEALTH_INTERVAL:-15s}
+      start_interval: ${HEALTH_START_INTERVAL:-10s}
       timeout: 3s
       retries: 3
       start_period: ${HEALTH_MAX_WAIT:-30m}
@@ -168,10 +168,15 @@ services:
     volumes:
       - ${STACK_DIR}:/opt/vllm:ro
       - /etc/localtime:/etc/localtime:ro
+      - /data/cache/pd-capture:/tmp/pd_capture
     environment:
       LB_PROXY_LOG_FILE: /tmp/pd_proxy.log
       # pd = 自研 P-first proxy（默认）；layerwise = 官方 D-first layerwise proxy
       ROUTER_IMPL: ${ROUTER_IMPL:-pd}
+      # 调试：逐请求记录输出 token id，抓“首次出现”的坏 token；默认关闭。
+      PD_CAPTURE_TOKEN_IDS: ${PD_CAPTURE_TOKEN_IDS:-0}
+      PD_CAPTURE_DIR: /tmp/pd_capture
+      PD_CAPTURE_STORE_PROMPT: ${PD_CAPTURE_STORE_PROMPT:-0}
     command:
       - python3
       - /opt/vllm/shim/router_entry.py
