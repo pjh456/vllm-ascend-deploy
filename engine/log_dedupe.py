@@ -5,11 +5,15 @@
 
 vLLM 每个 TP rank 起一个 Worker_* 进程，各自会打印相同的 INFO/WARNING 行，
 带 ``(Worker_TPx_EPx pid=N)`` 前缀。本脚本作为 supervisor 以合并后的
-stdout/stderr 运行引擎、转发信号并传递退出码；Worker 行去掉前缀与时间戳后
-若同一条消息在 WINDOW_S 内已出现过，则只保留首次那一份。
+stdout/stderr 运行引擎、转发信号并传递退出码。
+
+Worker 行去掉前缀与时间戳后按「出现次数」去重：首次输出并登记；同一消息再次
+出现即抑制；当计数达到预期的 Worker 进程数（``LOG_DEDUPE_RANKS``，脚本导出
+为 TP）时删除该 key 释放内存，下一轮同样的行重新按首次输出。只为永不凑齐
+rank 次的唯一行保留一个 LRU 上限兜底。
 
 ERROR/CRITICAL 级别和 Traceback/异常文本永远原样输出（报错时各 rank 的消息
-都看得到）。
+都看得到）。去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
 """
 
 import os
@@ -17,10 +21,11 @@ import re
 import signal
 import subprocess
 import sys
-import time
+from collections import OrderedDict
 
-WINDOW_S = 20.0
 RAW_MAX_BYTES = 100 * 1024 * 1024
+# 只为「凑不齐全部 rank 次的唯一行」兜底：LRU 上限，避免 pending 无限增长
+MAX_PENDING = 65536
 PREFIX_RE = re.compile(
     r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=\d+\) (.*)$"
 )
@@ -103,24 +108,36 @@ def main(argv: list[str]) -> int:
 
     out = sys.stdout
     raw_log = RawLog()
-    seen: dict[str, float] = {}
+    # 预期的 Worker 进程数（= TP，脚本导出 LOG_DEDUPE_RANKS；兜底 COMMON_TP）。
+    try:
+        ranks = int(os.environ.get("LOG_DEDUPE_RANKS") or os.environ.get("COMMON_TP") or 0)
+    except ValueError:
+        ranks = 0
+    dedupe_enabled = ranks != 1
+    # 已输出、等待其余 rank 补齐的 key -> 出现次数。达到 ranks 次就删掉该 key
+    # 释放内存；后续同消息再次出现（下一阶段）重新按首次输出。
+    pending: OrderedDict[str, int] = OrderedDict()
     suppressed = 0
     try:
         for raw in child.stdout:
             line = raw.decode("utf-8", "replace").rstrip("\n")
             raw_log.write(line)
             match = PREFIX_RE.match(line)
-            if match and not ERROR_RE.search(line):
+            if dedupe_enabled and match and not ERROR_RE.search(line):
                 key = TS_RE.sub("", match.group(2)).strip()
-                now = time.monotonic()
-                last = seen.get(key)
-                if last is not None and now - last < WINDOW_S:
-                    seen[key] = now
+                count = pending.get(key)
+                if count is not None:
                     suppressed += 1
+                    count += 1
+                    if ranks > 0 and count >= ranks:
+                        del pending[key]
+                    else:
+                        pending[key] = count
+                        pending.move_to_end(key)
                     continue
-                seen[key] = now
-                if len(seen) > 4096:
-                    seen = {k: v for k, v in seen.items() if now - v < WINDOW_S}
+                pending[key] = 1
+                if len(pending) > MAX_PENDING:
+                    pending.popitem(last=False)
             out.write(line + "\n")
             out.flush()
     finally:

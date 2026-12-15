@@ -93,8 +93,11 @@ vLLM 每个 TP rank 一个 `Worker_*` 进程，各自打印相同的 INFO/WARNIN
 （前缀 `(Worker_TPx_EPx pid=...)`），容器日志被刷成 TP 份。`engine/log_dedupe.py`
 包在 `vllm serve` 外层（prefill/decode/single 共用）：作为 supervisor 合并
 stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退出码；Worker
-行去掉前缀与时间戳后 20s 窗口内重复的只留第一份，`ERROR`/`CRITICAL`/Traceback/
-`*Error*`/`*Exception*` 永不抑制（报错时各 rank 的消息都保留）。
+行去掉前缀与时间戳后按「出现次数」去重：首次输出并登记，同一消息再次出现即
+抑制，计数达到 `LOG_DEDUPE_RANKS`（脚本导出为 effective TP）时删除该 key
+释放内存，下一阶段再出现同样的行重新输出；永不凑齐 rank 次的唯一行由 65536
+条 LRU 上限兜底。`ERROR`/`CRITICAL`/Traceback/`*Error*`/`*Exception*` 永不
+抑制（报错时各 rank 的消息都保留）。
 
 去重前的全量原始行另落盘到 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`
 （容器内 `/root/.cache/vllm-logs`，宿主可见、容器重建后仍在），单文件超
