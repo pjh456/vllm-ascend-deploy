@@ -116,6 +116,14 @@ if [[ "$(id -u)" == "0" ]]; then
       chmod u+rwx "$d"
     fi
   done
+  # git fetch 会原地重写 .git/FETCH_HEAD（目录属主不够，必须也 chown 文件）；
+  # 只对实际要 pin 的仓库改 .git（合计约 240M，远小于整个 working tree）。
+  if [[ -n "${VLLM_ASCEND_BRANCH:-}" && -d /vllm-workspace/vllm-ascend/.git ]]; then
+    chown -R "${ENGINE_UID}:${ENGINE_GID}" /vllm-workspace/vllm-ascend/.git
+  fi
+  if [[ -n "${VLLM_BRANCH:-}" && -d /vllm-workspace/vllm/.git ]]; then
+    chown -R "${ENGINE_UID}:${ENGINE_GID}" /vllm-workspace/vllm/.git
+  fi
   for d in /usr/local/Ascend/cann-*/opp/vendors; do
     if [[ -d "$d" ]]; then
       chmod -R a+rX "$d"

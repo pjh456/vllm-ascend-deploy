@@ -57,8 +57,10 @@ root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段
    `USER`/`HOME` 环境变量不顶用，必须能解析 UID）。
 2. 把镜像自带的 `/vllm-workspace`、`/root`、`/workspace` 的**目录**属主改成
    `ENGINE_UID:ENGINE_GID`（`find -xdev -type d`，只改目录，避免 overlayfs 对
-   2G+ 镜像文件 copy-up 导致启动数分钟），并给顶层目录 `u+rwx`；降权后 git
-   checkout / Python 原子替换 / 缓存写入可正常工作。
+   2G+ 镜像文件 copy-up 导致启动数分钟；配置了 `VLLM_ASCEND_BRANCH`/
+   `VLLM_BRANCH` 时额外递归 chown 对应仓库的 `.git` 目录，因为 git fetch 会
+   原地重写 `.git/FETCH_HEAD`），并给顶层目录 `u+rwx`；降权后 git checkout /
+   Python 原子替换 / 缓存写入可正常工作。
 3. `chmod -R a+rX /usr/local/Ascend/cann-*/opp/vendors`：QLI 等 vendor op 库在
    `LD_LIBRARY_PATH` 里，镜像里目录是 750 root，非 root 读不到会 EACCES。
 4. 建 `/ascend/log`、`/home/vllm/ascend/log`（CANN 日志 `~/ascend/log` 的父
