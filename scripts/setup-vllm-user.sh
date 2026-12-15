@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# 宿主机一次性初始化：创建引擎容器专用的 vllm 服务账号（默认 uid/gid 1500）。
-# 容器以 vllm:HwHiAiUser 运行（ENGINE_GID 取宿主机 HwHiAiUser 组），
-# 部署用户需同时在 HwHiAiUser 组里才能直接清缓存。
+# 幂等创建引擎容器专用的 vllm 服务账号（默认 uid 1500）。
+# 已存在（按名字或按 uid）直接退出；缺失时 sudo 建组+建账号，sudo 会在
+# 终端里要一次密码。init.sh 和 check.py 都会调用本脚本。
 set -euo pipefail
 
 uid="${1:-1500}"
+name="${2:-vllm}"
 
-getent group vllm >/dev/null 2>&1 || sudo groupadd -g "$uid" vllm
-id -u vllm >/dev/null 2>&1 || sudo useradd -r -u "$uid" -g "$uid" -M -s /usr/sbin/nologin vllm
+if id -u "$name" >/dev/null 2>&1; then
+  cur="$(id -u "$name")"
+  [[ "$cur" == "$uid" ]] && exit 0
+  echo "WARN: 用户 $name 已存在但 uid=$cur != $uid，不改动" >&2
+  exit 0
+fi
+if getent passwd "$uid" >/dev/null 2>&1; then
+  echo "WARN: uid $uid 已被 $(getent passwd "$uid" | cut -d: -f1) 占用，改用该账号跑引擎也行（ENGINE_UID=$uid）" >&2
+  exit 0
+fi
 
-echo "vllm 用户就绪 (uid=$uid)。"
-echo "确认部署用户在 HwHiAiUser 组: id $(whoami) | grep HwHiAiUser"
-echo "然后把 ENGINE_UID=$uid、ENGINE_GID=\$(getent group HwHiAiUser | cut -d: -f3) 写进 hosts/<h>/.env"
+sudo groupadd -g "$uid" "$name"
+sudo useradd -r -u "$uid" -g "$uid" -M -s /usr/sbin/nologin "$name"
+echo "created $name (uid=$uid)"

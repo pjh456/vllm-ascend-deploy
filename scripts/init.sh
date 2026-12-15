@@ -36,5 +36,14 @@ sed -i "s/__HOST__/${HOST}/g" "$DST/.env"
 sed -i "s/^COMPOSE_PROJECT_NAME=.*/COMPOSE_PROJECT_NAME=vllm-${HOST//./-}/" "$DST/.env"
 sed -i "s/^STACK_MODE=.*/STACK_MODE=${MODE}/" "$DST/.env"
 
+# 引擎降权：GID 取宿主机 HwHiAiUser 组（NPU 设备权限组），并建好专用 vllm 账号。
+hwgi_gid="$(getent group HwHiAiUser | cut -d: -f3 || true)"
+if [[ -n "$hwgi_gid" ]]; then
+  sed -i "s/^ENGINE_GID=.*/ENGINE_GID=${hwgi_gid}/" "$DST/.env"
+else
+  echo "WARN: 宿主机没有 HwHiAiUser 组，ENGINE_GID 保持 .env.example 默认值，自行确认" >&2
+fi
+scripts/setup-vllm-user.sh 1500 || echo "WARN: vllm 账号未创建，稍后手动跑 scripts/setup-vllm-user.sh" >&2
+
 echo "created ${DST} (mode=${MODE})"
 echo "替换 ${DST}/.env 与同目录文件里的 __占位符__，然后执行: make check HOST=${HOST}"

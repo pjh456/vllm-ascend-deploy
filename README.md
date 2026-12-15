@@ -61,6 +61,11 @@ NPU 设备；同时 `${CACHE_ROOT}` 下的编译产物（triton/vllm/torch_exten
 static-kernel）属主为 vllm:HwHiAiUser 且组可写（umask 002），部署用户都在
 HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 root 容器兜底。
 
+账号创建是自动的：`make init` 生成配置时探测 HwHiAiUser gid 写入 `ENGINE_GID`
+并调 `scripts/setup-vllm-user.sh` 建账号；`check.py`（每次 `make up` 必经）
+发现 `ENGINE_UID` 在宿主机没有账号时会就地再建一次（sudo 在终端要密码）。
+手动补建：`scripts/setup-vllm-user.sh [uid]`。
+
 torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分支一动
 就跨 commit 复用，npugraph_ex 会炸 `too many values to unpack`。戳机制兜底：
 `check.py`（`make up` 自动经过）解析 `VLLM_ASCEND_BRANCH`（及可选 `VLLM_BRANCH`）

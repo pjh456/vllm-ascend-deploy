@@ -128,6 +128,21 @@ def resolve_remote_sha(repo: str, ref: str, proxy: str) -> str | None:
     return parts[0] if parts else None
 
 
+def ensure_vllm_user(real: dict[str, str], errors: list[str]) -> None:
+    """ENGINE_UID 在宿主机没有对应账号时就地创建。
+
+    make up 在终端里跑，sudo 会直接要密码；建不出来才记错误。
+    """
+    uid = (real.get("ENGINE_UID") or "").strip()
+    if not uid:
+        return  # 缺键由 .env 缺键检查报告
+    if subprocess.run(["getent", "passwd", uid], capture_output=True, text=True).stdout.strip():
+        return
+    script = os.path.join(ROOT, "scripts", "setup-vllm-user.sh")
+    if subprocess.run(["bash", script, uid]).returncode != 0:
+        errors.append(f"ENGINE_UID={uid} 无对应账号且自动创建失败：手动跑 scripts/setup-vllm-user.sh {uid}")
+
+
 COMPILE_CACHE_DIRS = ("triton", "vllm", "static-kernel", "torch_extensions")
 
 
@@ -237,6 +252,7 @@ def main() -> int:
             if missing_rt:
                 errors.append(f"runtime.env 缺少键: {', '.join(missing_rt)}")
 
+    ensure_vllm_user(real, errors)
     probe_compile_cache(real, rt)
 
     port_keys = ("S_PORT",) if mode == "single" else PORT_KEYS
