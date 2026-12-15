@@ -17,7 +17,7 @@
   5. 首个 chunk 已发给客户端之后绝不重试 (first_chunk_sent 守卫)
 
 端点: /v1/completions, /v1/chat/completions, /v1/models, /healthcheck,
-/reset_prefix_cache。日志双写 /tmp/pd_proxy.log (可用 LB_PROXY_LOG_FILE
+/metrics, /reset_prefix_cache。日志双写 /tmp/pd_proxy.log (可用 LB_PROXY_LOG_FILE
 覆盖) + stdout (docker logs 可见)。
 
 启动行为:
@@ -32,14 +32,11 @@
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
-import hashlib
 import ipaddress
-import json
 import logging
 import os
-import re
+import random
 import sys
 import time
 import uuid
@@ -48,10 +45,42 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import AsyncIterator
 
+# pd_proxy.py 既可能被直接执行（router_entry.py 用 execv），也可能被测试用
+# spec_from_file_location 加载；两种情况都要保证 shim/ 在 sys.path 上。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
+
+from pdproxy import metrics
+from pdproxy.capture import _TokenCapture, _maybe_record_repetition, _sanitize_stream
+from pdproxy.config import (
+    BACKEND_CHECK_TIMEOUT_S,
+    BACKEND_FAILURES_BEFORE_DOWN,
+    CAPTURE_TOKEN_IDS,
+    CONNECT_TIMEOUT_S,
+    MAX_BODY_BYTES,
+    MAX_INFLIGHT,
+    MAX_RECOMPUTE_RETRIES,
+    PREFILL_TIMEOUT_S,
+    RESET_TOKEN,
+    WRITE_TIMEOUT_S,
+    Args,
+    get_args,
+    parse_args,
+)
+from pdproxy.sse import (
+    aclose_quietly,
+    encode_response_chunk,
+    event_payload,
+    extract_cached_tokens,
+    iter_stream_events,
+    loads as json_loads,
+    merge_cached_tokens_in_chunk,
+)
 
 try:
     import uvloop
@@ -61,105 +90,6 @@ except ImportError:
     pass
 
 logger = logging.getLogger("pd_proxy")
-
-# D 侧 KV 传输失败会把请求打回 P 重算。proxy 对所有重试复用同一个
-# request_id, 所以必须在上限处终止, 否则一次持续性失败会无限重 prefill。
-MAX_RECOMPUTE_RETRIES = int(os.getenv("PD_MAX_RECOMPUTE_RETRIES", "3"))
-
-# 输出重复（结巴）现场记录。只在命中时写一行 JSON，不影响响应。
-REPETITION_WATCH = os.getenv("PD_REPETITION_WATCH", "1") == "1"
-REPETITION_DIR = os.getenv("PD_REPETITION_DIR", "/tmp/pd_repetition")
-REPETITION_STORE_PROMPT = os.getenv("PD_REPETITION_STORE_PROMPT", "0") == "1"
-_REPETITION_ALLOW = frozenset(
-    {"哈哈", "谢谢", "看看", "试试", "想想", "说说", "慢慢", "刚刚", "常常", "天天", "人人", "处处", "好好", "多多"}
-)
-
-
-def _repetitive_spans(text: str, max_len: int = 6) -> list[tuple[int, int]]:
-    """Return spans of immediately repeated units (``完整完整``, ``跟跟``)."""
-    if len(text) < 8:
-        return []
-    spans: list[tuple[int, int]] = []
-    for length in range(1, max_len + 1):
-        for match in re.finditer(r"(.{%d})\1" % length, text):
-            unit = match.group(1)
-            if not unit.strip() or unit in _REPETITION_ALLOW or unit * 2 in _REPETITION_ALLOW:
-                continue
-            if all(ch in "0123456789.%-_=+*/\\|" for ch in unit):
-                continue
-            start, end = match.span()
-            if any(start < other_end and other_start < end for other_start, other_end in spans):
-                continue
-            spans.append((start, end))
-    return spans
-
-
-def _maybe_record_repetition(
-    request_id: str,
-    req_data: dict,
-    generated: str,
-    completion_tokens: int,
-    retry_count: int,
-    reported_cached: int,
-) -> None:
-    if not REPETITION_WATCH or len(generated) < 40:
-        return
-    spans = _repetitive_spans(generated)
-    # One duplicated multi-char unit can be legitimate; require two hits or a
-    # long (>=3 char) unit repeated back to back.
-    if len(spans) < 2 and not any(end - start >= 6 for start, end in spans):
-        return
-    try:
-        prompt = req_data.get("prompt")
-        if prompt is None:
-            prompt = req_data.get("messages")
-        prompt_text = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=False)
-        record = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "request_id": request_id,
-            "model": req_data.get("model"),
-            "prompt_chars": len(prompt_text),
-            "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8", "ignore")).hexdigest(),
-            "prompt_head": prompt_text[:256],
-            "prompt_tail": prompt_text[-256:],
-            "max_tokens": req_data.get("max_tokens"),
-            "temperature": req_data.get("temperature"),
-            "top_p": req_data.get("top_p"),
-            "top_k": req_data.get("top_k"),
-            "repetition_penalty": req_data.get("repetition_penalty"),
-            "output_chars": len(generated),
-            "completion_tokens": completion_tokens,
-            "recompute_retries": retry_count,
-            "reported_cached_tokens": reported_cached,
-            "span_count": len(spans),
-            "spans": [[s, e, generated[s:e]] for s, e in spans[:8]],
-            "output_head": generated[:512],
-            "output_tail": generated[-512:],
-        }
-        if REPETITION_STORE_PROMPT:
-            record["prompt"] = prompt_text
-            record["output"] = generated[:8192]
-        os.makedirs(REPETITION_DIR, exist_ok=True)
-        path = os.path.join(REPETITION_DIR, "events.jsonl")
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        logger.warning(
-            "req=%s repetition detected: spans=%d retries=%d chars=%d -> %s",
-            request_id,
-            len(spans),
-            retry_count,
-            len(generated),
-            path,
-        )
-    except Exception:
-        # The deploy mount is read-only for the router; stdout keeps the record
-        # in docker logs so a rare event is still recoverable.
-        try:
-            fallback = locals().get("record", {"request_id": request_id, "spans": spans})
-            logger.warning("repetition record req=%s %s", request_id, json.dumps(fallback, ensure_ascii=False))
-        finally:
-            logger.exception("repetition recorder failed for req=%s", request_id)
-
 
 def recompute_max_tokens(origin_max_tokens: int, completion_tokens: int, retry_count: int) -> int:
     """重算后剩余的 output 预算; 晚到的重算可能已超过原预算, 必须钳到 >=1."""
@@ -173,64 +103,6 @@ def recompute_retry_budget(
     if retry_count > MAX_RECOMPUTE_RETRIES:
         return None
     return recompute_max_tokens(origin_max_tokens, completion_tokens, retry_count)
-
-
-# ---------------------------------------------------------------------------
-# 参数 / 日志
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class Args:
-    host: str = "0.0.0.0"
-    port: int = 8080
-    prefiller_host: str = "127.0.0.1"
-    prefiller_port: int = 8100
-    decoder_host: str = "127.0.0.1"
-    decoder_port: int = 8200
-    max_retries: int = 3
-    retry_delay: float = 0.001
-    # Prefill retries must wait out an in-flight KV publication (-3007
-    # UNLOCKED). Decode transport retries keep the fast delay.
-    prefill_retry_delay: float = 0.001
-    backend_check_interval: float = 15.0
-    log_level: str = "INFO"
-
-
-_args: Args | None = None
-
-
-def parse_args() -> Args:
-    p = argparse.ArgumentParser(description="qwen36 1P1D PD-disaggregated proxy")
-    p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--prefiller-host", default="127.0.0.1")
-    p.add_argument("--prefiller-port", type=int, default=8100)
-    p.add_argument("--decoder-host", default="127.0.0.1")
-    p.add_argument("--decoder-port", type=int, default=8200)
-    p.add_argument("--max-retries", type=int, default=3)
-    p.add_argument("--retry-delay", type=float, default=0.001)
-    p.add_argument("--prefill-retry-delay", type=float, default=0.001)
-    p.add_argument(
-        "--backend-check-interval",
-        type=float,
-        default=15.0,
-        help="Backend /health polling interval in seconds (15s once both are ready)",
-    )
-    p.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
-    )
-    ns = p.parse_args()
-    return Args(**vars(ns))
-
-
-def get_args() -> Args:
-    global _args
-    if _args is None:
-        _args = parse_args()
-    return _args
 
 
 def setup_logging(log_level: str) -> None:
@@ -295,32 +167,53 @@ def get_runtime() -> Runtime:
 
 async def check_backend(client: httpx.AsyncClient) -> bool:
     try:
-        resp = await client.get("/models", timeout=3.0)
+        resp = await client.get("/models", timeout=BACKEND_CHECK_TIMEOUT_S)
         return resp.status_code == 200
     except (httpx.RequestError, httpx.HTTPStatusError):
         return False
 
 
 async def readiness_loop(rt: Runtime) -> None:
-    """轮询 P/D /health。未 ready 时 handle_pd 返回 503; ready 后慢速复查,
-    后端掉线降级回 503 并告警, 恢复后自动重新服务."""
+    """轮询 P/D /models。未 ready 时 handle_pd 返回 503; ready 后慢速复查,
+    后端连续失败 N 次才降级 (避免长 prefill 期间短暂超时导致 503 抖动),
+    恢复后自动重新服务."""
     args = get_args()
+    prefill_failures = 0
+    decode_failures = 0
     while True:
         interval = args.backend_check_interval
         prefill_ok = await check_backend(rt.prefill_client)
         decode_ok = await check_backend(rt.decode_client)
-        if prefill_ok and not rt.ready_prefill:
-            rt.ready_prefill = True
-            logger.info("Prefill backend ready")
-        elif not prefill_ok and rt.ready_prefill:
-            rt.ready_prefill = False
-            logger.warning("Prefill backend unavailable; rejecting new requests until it recovers")
-        if decode_ok and not rt.ready_decode:
-            rt.ready_decode = True
-            logger.info("Decode backend ready")
-        elif not decode_ok and rt.ready_decode:
-            rt.ready_decode = False
-            logger.warning("Decode backend unavailable; rejecting new requests until it recovers")
+        if prefill_ok:
+            prefill_failures = 0
+            if not rt.ready_prefill:
+                rt.ready_prefill = True
+                logger.info("Prefill backend ready")
+        else:
+            prefill_failures += 1
+            if rt.ready_prefill and prefill_failures >= BACKEND_FAILURES_BEFORE_DOWN:
+                rt.ready_prefill = False
+                logger.warning(
+                    "Prefill backend unavailable (%d consecutive checks); "
+                    "rejecting new requests until it recovers",
+                    prefill_failures,
+                )
+        if decode_ok:
+            decode_failures = 0
+            if not rt.ready_decode:
+                rt.ready_decode = True
+                logger.info("Decode backend ready")
+        else:
+            decode_failures += 1
+            if rt.ready_decode and decode_failures >= BACKEND_FAILURES_BEFORE_DOWN:
+                rt.ready_decode = False
+                logger.warning(
+                    "Decode backend unavailable (%d consecutive checks); "
+                    "rejecting new requests until it recovers",
+                    decode_failures,
+                )
+        metrics.set_backend_ready("prefill", rt.ready_prefill)
+        metrics.set_backend_ready("decode", rt.ready_decode)
         if rt.ready_prefill and rt.ready_decode:
             interval = 15.0
         await asyncio.sleep(interval)
@@ -377,16 +270,21 @@ async def lifespan(_app: FastAPI):
     global _runtime
     args = get_args()
     limits = httpx.Limits(max_connections=100000, max_keepalive_connections=100000)
+    # decode 可能长时间无新 token（长 prefill/排队），read 不设上限；connect 必须有界，
+    # 否则后端挂死时请求会永久占住 inflight。prefill 的总时长在 send_prefill_request 里覆盖。
+    timeout = httpx.Timeout(
+        connect=CONNECT_TIMEOUT_S, read=None, write=WRITE_TIMEOUT_S, pool=CONNECT_TIMEOUT_S
+    )
     _runtime = Runtime(
         prefiller=(args.prefiller_host, args.prefiller_port),
         decoder=(args.decoder_host, args.decoder_port),
         prefill_client=httpx.AsyncClient(
-            timeout=None,
+            timeout=timeout,
             base_url=build_server_url(args.prefiller_host, args.prefiller_port) + "/v1",
             limits=limits,
         ),
         decode_client=httpx.AsyncClient(
-            timeout=None,
+            timeout=timeout,
             base_url=build_server_url(args.decoder_host, args.decoder_port) + "/v1",
             limits=limits,
         ),
@@ -398,13 +296,17 @@ async def lifespan(_app: FastAPI):
         args.decoder_host,
         args.decoder_port,
     )
+    metrics.set_inflight(0)
+    metrics.set_backend_ready("prefill", False)
+    metrics.set_backend_ready("decode", False)
     readiness_task = asyncio.create_task(readiness_loop(_runtime))
     tail_task = asyncio.create_task(tail_startup_logs(_runtime))
     try:
         yield
     finally:
-        readiness_task.cancel()
-        tail_task.cancel()
+        for task in (readiness_task, tail_task):
+            task.cancel()
+        await asyncio.gather(readiness_task, tail_task, return_exceptions=True)
         await _runtime.prefill_client.aclose()
         await _runtime.decode_client.aclose()
         _runtime = None
@@ -420,10 +322,11 @@ def next_req_id() -> str:
 
 
 def auth_headers(request_id: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
-        "X-Request-Id": request_id,
-    }
+    headers = {"X-Request-Id": request_id}
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 def build_prefill_request(req_data: dict) -> dict:
@@ -440,50 +343,12 @@ def build_prefill_request(req_data: dict) -> dict:
     payload["stream"] = False
     payload["max_tokens"] = 1
     payload["min_tokens"] = 1
+    # token id 现场记录只需要 decode 侧；prefill 不需要回传整段 prompt ids。
+    payload.pop("return_token_ids", None)
     if "max_completion_tokens" in payload:
         payload["max_completion_tokens"] = 1
     payload.pop("stream_options", None)
     return payload
-
-
-def extract_cached_tokens(response_json: dict) -> int:
-    """取 P 响应的 usage.prompt_tokens_details.cached_tokens, 取不到为 0."""
-    usage = response_json.get("usage") or {}
-    details = usage.get("prompt_tokens_details") or {}
-    cached = details.get("cached_tokens")
-    return cached if isinstance(cached, int) else 0
-
-
-def merge_cached_tokens_in_chunk(chunk_json: dict, prefiller_cached_tokens: int) -> bool:
-    """把 P/D 两侧 cached_tokens 合并进 chunk 的 usage, 报 max(P, D).
-
-    旧版无条件用 P 的值覆盖 D (P 未上报时为 0), 会把 D 侧真实的前缀缓存命中清零。
-    """
-    usage = chunk_json.get("usage")
-    if not isinstance(usage, dict):
-        return False
-    details = usage.get("prompt_tokens_details")
-    decoder_cached = None
-    if isinstance(details, dict):
-        raw = details.get("cached_tokens")
-        decoder_cached = raw if isinstance(raw, int) else None
-    reported = max(prefiller_cached_tokens, decoder_cached or 0)
-    if not isinstance(details, dict):
-        details = {}
-    details["cached_tokens"] = reported
-    usage["prompt_tokens_details"] = details
-    logger.info(
-        "cached_tokens merged: prefiller=%d decoder=%s -> reported=%d",
-        prefiller_cached_tokens,
-        decoder_cached if decoder_cached is not None else "absent",
-        reported,
-    )
-    return True
-
-
-def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
-    chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
-    return b"data: " + chunk + b"\n\n" if is_sse else chunk
 
 
 # ---------------------------------------------------------------------------
@@ -497,9 +362,17 @@ async def send_prefill_request(api: str, req_data: dict, request_id: str) -> htt
     payload = build_prefill_request(req_data)
     headers = auth_headers(request_id)
     max_attempts = max(1, args.max_retries)
+    timeout = httpx.Timeout(
+        connect=CONNECT_TIMEOUT_S,
+        read=PREFILL_TIMEOUT_S,
+        write=WRITE_TIMEOUT_S,
+        pool=CONNECT_TIMEOUT_S,
+    )
     for attempt in range(1, max_attempts + 1):
         try:
-            response = await rt.prefill_client.post(api, json=payload, headers=headers)
+            response = await rt.prefill_client.post(
+                api, json=payload, headers=headers, timeout=timeout
+            )
             response.raise_for_status()
             return response
         except httpx.HTTPStatusError as exc:
@@ -510,7 +383,8 @@ async def send_prefill_request(api: str, req_data: dict, request_id: str) -> htt
             if attempt == max_attempts:
                 raise
             logger.warning("req=%s prefill attempt %d failed: %s", request_id, attempt, exc)
-        await asyncio.sleep(max(args.prefill_retry_delay, args.retry_delay) * (2 ** (attempt - 1)))
+        delay = max(args.prefill_retry_delay, args.retry_delay) * (2 ** (attempt - 1))
+        await asyncio.sleep(delay * (0.5 + random.random() * 0.5))
 
 
 async def stream_decode_response(
@@ -539,19 +413,22 @@ async def stream_decode_response(
             logger.warning("req=%s decode attempt %d failed: %s", request_id, attempt, exc)
         except httpx.RequestError as exc:
             if first_chunk_sent:
+                # 已经向客户端发过数据，不能重试；但也不能静默 EOF，否则客户端会把
+                # 截断的 200 当成完整回答（表现为 IncompleteRead / 提前结束）。
                 logger.error("req=%s decode stream interrupted after sending: %s", request_id, exc)
-                return
+                raise
             if attempt == max_attempts:
                 raise
             logger.warning("req=%s decode attempt %d failed: %s", request_id, attempt, exc)
         except Exception as exc:
             if first_chunk_sent:
                 logger.error("req=%s decode stream interrupted after sending: %s", request_id, exc)
-                return
+                raise
             if attempt == max_attempts:
                 raise
             logger.warning("req=%s decode attempt %d failed: %s", request_id, attempt, exc)
-        await asyncio.sleep(args.retry_delay * (2 ** (attempt - 1)))
+        delay = args.retry_delay * (2 ** (attempt - 1))
+        await asyncio.sleep(delay * (0.5 + random.random() * 0.5))
 
 
 async def _replay_first_chunk(first_chunk: bytes, gen: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
@@ -560,6 +437,49 @@ async def _replay_first_chunk(first_chunk: bytes, gen: AsyncIterator[bytes]) -> 
         yield first_chunk
     async for chunk in gen:
         yield chunk
+
+
+def _set_recompute_prompt(
+    req_data: dict,
+    origin_prompt,
+    generated_text: str,
+    chat_flag: bool,
+    chat_last_index: int | None,
+    capture: "_TokenCapture | None",
+) -> bool:
+    """把已生成内容拼回 prompt；不支持的 prompt 形态返回 False（调用方终止重算）。
+
+    chat 场景拼到最后一条 message（通常是 user），而不是 messages[0]（多半是
+    system）；每次都从 origin_prompt 重建，保证多次重算不会重复拼接。
+    """
+    if chat_flag:
+        messages = req_data.get("messages")
+        if not isinstance(messages, list) or chat_last_index is None or not messages:
+            return False
+        target = messages[chat_last_index]
+        if isinstance(origin_prompt, list):
+            target["content"] = origin_prompt + (
+                [{"type": "text", "text": generated_text}] if generated_text else []
+            )
+        else:
+            target["content"] = (origin_prompt or "") + generated_text
+        return True
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, str) or prompt is None:
+        req_data["prompt"] = (prompt or "") + generated_text
+        return True
+    if isinstance(prompt, list):
+        # completions 也支持 token id 列表；只有拿到已生成 id 时才能安全续接。
+        if (
+            prompt
+            and all(isinstance(item, int) for item in prompt)
+            and capture is not None
+            and capture.token_ids
+        ):
+            req_data["prompt"] = list(origin_prompt) + list(capture.token_ids)
+            return True
+        return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +505,9 @@ def with_cancellation(handler_func):
         )
         for task in pending:
             task.cancel()
+        if pending:
+            # 等取消真正落地：release()/capture.finish()/上游流关闭都在 finally 里。
+            await asyncio.gather(*pending, return_exceptions=True)
         if handler_task in done:
             return handler_task.result()
         return None
@@ -607,6 +530,7 @@ async def handle_pd(api: str, request: Request):
             rt.ready_prefill,
             rt.ready_decode,
         )
+        metrics.observe_request(api, False, 503, 0.0)
         return JSONResponse(
             status_code=503,
             content={
@@ -614,6 +538,22 @@ async def handle_pd(api: str, request: Request):
                     "message": "Prefill/decode backends are starting; retry shortly",
                     "type": "server_error",
                     "code": "backends_not_ready",
+                }
+            },
+        )
+    if MAX_INFLIGHT > 0 and rt.active_requests >= MAX_INFLIGHT:
+        logger.warning(
+            "%s rejected: inflight %d >= limit %d", api, rt.active_requests, MAX_INFLIGHT
+        )
+        metrics.observe_request(api, False, 429, 0.0)
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": "1"},
+            content={
+                "error": {
+                    "message": f"Proxy inflight limit ({MAX_INFLIGHT}) reached; retry shortly",
+                    "type": "rate_limit_error",
+                    "code": "too_many_requests",
                 }
             },
         )
@@ -625,35 +565,98 @@ async def handle_pd(api: str, request: Request):
         if not released:
             released = True
             rt.active_requests = max(0, rt.active_requests - 1)
+            metrics.set_inflight(rt.active_requests)
 
     try:
-        req_data = await request.json()
-        req_body = await request.body()
+        try:
+            req_body = await request.body()
+        except ClientDisconnect:
+            return Response(status_code=499)
+        if MAX_BODY_BYTES > 0 and len(req_body) > MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "message": f"Request body exceeds {MAX_BODY_BYTES} bytes",
+                        "type": "invalid_request_error",
+                        "code": "body_too_large",
+                    }
+                },
+            )
+        try:
+            req_data = json_loads(req_body)
+        except (ValueError, TypeError):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "Request body is not valid JSON",
+                        "type": "invalid_request_error",
+                        "code": "invalid_json",
+                    }
+                },
+            )
+        if not isinstance(req_data, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "Request body must be a JSON object",
+                        "type": "invalid_request_error",
+                        "code": "invalid_json",
+                    }
+                },
+            )
         request_length = len(req_body)
         stream_flag = bool(req_data.get("stream", False))
+        messages = req_data.get("messages")
         chat_flag = "messages" in req_data
+        chat_last_index = None
         if "prompt" in req_data:
             origin_prompt = req_data["prompt"]
-        elif chat_flag:
-            origin_prompt = req_data["messages"][0].get("content", "")
+        elif isinstance(messages, list) and messages:
+            # chat 续写要拼到最后一条 message（通常是 user），不是 messages[0]。
+            chat_last_index = len(messages) - 1
+            origin_prompt = messages[chat_last_index].get("content", "")
         else:
             origin_prompt = ""
-        origin_max_tokens = req_data.get("max_tokens", 16)
+        if req_data.get("max_completion_tokens") is not None:
+            max_tokens_key = "max_completion_tokens"
+        else:
+            max_tokens_key = "max_tokens"
+        origin_max_tokens = req_data.get(max_tokens_key)
+        if not isinstance(origin_max_tokens, int):
+            origin_max_tokens = 16
 
-        request_id = next_req_id()
+        # 透传客户端 request id，压测/抓 token 时才能和 proxy 日志对齐。
+        request_id = (request.headers.get("x-request-id") or "").strip()[:200] or next_req_id()
         rt.active_requests += 1
         rt.total_requests += 1
+        metrics.set_inflight(rt.active_requests)
         request_start = time.time()
-        logger.info("req=%s api=%s stream=%s bytes=%d", request_id, api, stream_flag, request_length)
+        client_ip = (
+            (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else "-")
+        )
+        logger.info(
+            "req=%s ip=%s api=%s stream=%s bytes=%d",
+            request_id,
+            client_ip,
+            api,
+            stream_flag,
+            request_length,
+        )
 
         # ---- 阶段 1: P prefill, 取 kv_transfer_params ----
         response = await send_prefill_request(api, req_data, request_id)
         response_json = response.json()
-        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        kv_transfer_params = response_json.get("kv_transfer_params") or {}
+        # 无条件清掉旧值：重算时 P 若返回空，不能把上一次的 block ids 带进 decode。
+        req_data.pop("kv_transfer_params", None)
         if kv_transfer_params:
             req_data["kv_transfer_params"] = kv_transfer_params
         prefiller_cached_tokens = extract_cached_tokens(response_json)
-        logger.info(
+        logger.debug(
             "req=%s kv_transfer=%s prefill_usage=%s",
             request_id,
             bool(kv_transfer_params),
@@ -662,7 +665,10 @@ async def handle_pd(api: str, request: Request):
 
         # ---- 阶段 2: 预开 decode 流 (不变量 2): 失败可返回真实状态码 ----
         prefill_done = time.time()
-        logger.info("req=%s phase_prefill %.3fs", request_id, prefill_done - request_start)
+        logger.debug("req=%s phase_prefill %.3fs", request_id, prefill_done - request_start)
+        if CAPTURE_TOKEN_IDS:
+            # 调试用：让 decode 回传 token id。prefill 侧已在 build_prefill_request 剥掉。
+            req_data["return_token_ids"] = True
         gen = stream_decode_response(api, req_data, request_id)
         try:
             preopened_first = await gen.__anext__()
@@ -693,47 +699,48 @@ async def handle_pd(api: str, request: Request):
 
         async def generate_stream() -> AsyncIterator[bytes]:
             generated_token = ""
-            logger.info(
-                "req=%s phase_decode_first %.3fs (from prefill end), total %.3fs",
-                request_id,
-                time.time() - prefill_done,
-                time.time() - request_start,
+            continuation_text = ""
+            capture = (
+                _TokenCapture(request_id, req_data, stream_flag) if CAPTURE_TOKEN_IDS else None
             )
+            first_chunk_at: float | None = None
             retry_count = 0
             completion_tokens = 0
             reported_cached = prefiller_cached_tokens
-            cur_gen = _replay_first_chunk(preopened_first, gen)
+            status_label = "200"
+
+            def _wrap(gen: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+                if capture is None:
+                    return gen
+                return _sanitize_stream(gen, capture, stream_flag)
+
+            cur_gen = _wrap(_replay_first_chunk(preopened_first, gen))
             try:
                 while True:
                     recomputed = False
-                    async for chunk in cur_gen:
-                        try:
-                            chunk_str = chunk.decode("utf-8").strip()
-                        except UnicodeDecodeError:
-                            yield chunk
+                    events = iter_stream_events(cur_gen, stream_flag)
+                    async for event, is_sse in events:
+                        if first_chunk_at is None:
+                            first_chunk_at = time.time()
+                        payload = event_payload(event, is_sse)
+                        if payload is None:
+                            yield event + b"\n\n" if is_sse else event
                             continue
-                        if not chunk_str:
-                            continue
-                        is_sse = chunk_str.startswith("data: ")
-                        if is_sse:
-                            chunk_str = chunk_str[len("data: ") :]
                         try:
-                            chunk_json = json.loads(chunk_str)
-                        except json.JSONDecodeError:
-                            yield chunk
+                            chunk_json = json_loads(payload)
+                        except (ValueError, TypeError):
+                            yield event + b"\n\n" if is_sse else event
                             continue
 
                         choices = chunk_json.get("choices", [])
                         if not choices:
                             # 流式末块 (stream_options.include_usage) 等无 choices 的 chunk
-                            if merge_cached_tokens_in_chunk(chunk_json, reported_cached):
-                                chunk = encode_response_chunk(chunk_json, is_sse)
-                            yield chunk
+                            merge_cached_tokens_in_chunk(chunk_json, reported_cached)
+                            yield encode_response_chunk(chunk_json, is_sse)
                             continue
                         if not stream_flag:
                             # 非流式: 单 JSON 响应, 回填 P 侧缓存命中数
-                            if merge_cached_tokens_in_chunk(chunk_json, reported_cached):
-                                chunk = encode_response_chunk(chunk_json, is_sse)
+                            merge_cached_tokens_in_chunk(chunk_json, reported_cached)
 
                         choice = choices[0]
                         delta = choice.get("delta") or {}
@@ -741,7 +748,16 @@ async def handle_pd(api: str, request: Request):
                         content = (
                             delta.get("content") or message.get("content") or choice.get("text") or ""
                         )
+                        reasoning = (
+                            delta.get("reasoning")
+                            or delta.get("reasoning_content")
+                            or message.get("reasoning")
+                            or message.get("reasoning_content")
+                            or ""
+                        )
                         generated_token += content
+                        # 重算续写要带上 reasoning，否则思考模型会丢掉前半段思考。
+                        continuation_text += reasoning + content
                         stop_reason = choice.get("stop_reason")
                         usage = chunk_json.get("usage") or {}
                         completion_tokens = (
@@ -777,27 +793,45 @@ async def handle_pd(api: str, request: Request):
                                     is_sse,
                                 )
                                 return
-                            if chat_flag:
-                                messages = req_data["messages"]
-                                messages[0]["content"] = (
-                                    origin_prompt
-                                    + ([{"type": "text", "text": generated_token}] if generated_token else [])
-                                    if isinstance(origin_prompt, list)
-                                    else (origin_prompt or "") + generated_token
+                            if not _set_recompute_prompt(
+                                req_data,
+                                origin_prompt,
+                                continuation_text,
+                                chat_flag,
+                                chat_last_index,
+                                capture,
+                            ):
+                                logger.error(
+                                    "req=%s recompute unsupported prompt type; terminating",
+                                    request_id,
                                 )
-                            else:
-                                req_data["prompt"] = origin_prompt + generated_token
-                            req_data["max_tokens"] = budget
+                                yield encode_response_chunk(
+                                    {
+                                        "error": {
+                                            "message": (
+                                                "Cannot recompute a request whose prompt is "
+                                                "a token-id/batch list"
+                                            ),
+                                            "type": "recompute_unsupported",
+                                            "code": "recompute_unsupported",
+                                        }
+                                    },
+                                    is_sse,
+                                )
+                                return
+                            req_data[max_tokens_key] = budget
                             logger.info(
-                                "req=%s recompute retry %d: completion_tokens=%d, max_tokens=%d",
+                                "req=%s recompute retry %d: completion_tokens=%d, %s=%d",
                                 request_id,
                                 retry_count,
                                 completion_tokens,
-                                req_data["max_tokens"],
+                                max_tokens_key,
+                                req_data[max_tokens_key],
                             )
                             resp = await send_prefill_request(api, req_data, request_id)
                             resp_json = resp.json()
-                            kvtp = resp_json.get("kv_transfer_params", {})
+                            kvtp = resp_json.get("kv_transfer_params") or {}
+                            req_data.pop("kv_transfer_params", None)
                             if kvtp:
                                 req_data["kv_transfer_params"] = kvtp
                             reported_cached = extract_cached_tokens(resp_json)
@@ -807,41 +841,125 @@ async def handle_pd(api: str, request: Request):
                                 retry_count,
                                 resp_json.get("usage"),
                             )
-                            cur_gen = stream_decode_response(api, req_data, request_id)
+                            await aclose_quietly(events)
+                            old_gen = cur_gen
+                            cur_gen = _wrap(stream_decode_response(api, req_data, request_id))
+                            await aclose_quietly(old_gen)
                             break
                         if retry_count > 0 and not stream_flag:
                             # 非流式: 客户端只应看到最终拼接全文, 覆盖中间重算的输出
                             if chat_flag:
-                                choice["message"]["content"] = generated_token
+                                choice.setdefault("message", {})["content"] = generated_token
                             else:
                                 choice["text"] = generated_token
-                            chunk = encode_response_chunk(chunk_json, is_sse)
-                        yield chunk
+                        yield encode_response_chunk(chunk_json, is_sse)
                     if not recomputed:
                         break
             except asyncio.CancelledError:
+                status_label = "499"
                 logger.warning("req=%s client cancelled; releasing", request_id)
                 raise
-            except Exception:
+            except Exception as exc:
+                status_label = "502"
                 logger.exception("req=%s decode stream error", request_id)
+                if stream_flag:
+                    # 错误事件 + raise: 不能让客户端把截断的流当成正常结束。
+                    yield encode_response_chunk(
+                        {
+                            "error": {
+                                "message": f"Decode stream failed: {exc}",
+                                "type": "upstream_error",
+                                "code": "decode_stream_failed",
+                            }
+                        },
+                        True,
+                    )
+                raise
             finally:
+                await aclose_quietly(cur_gen)
                 release()
-                _maybe_record_repetition(
-                    request_id, req_data, generated_token, completion_tokens, retry_count, reported_cached
-                )
+
+                def _finish_observability() -> None:
+                    if capture is not None:
+                        capture.finish(
+                            generated_token,
+                            completion_tokens,
+                            retry_count,
+                            reported_cached,
+                            time.time() - request_start,
+                            stream_flag,
+                        )
+                    _maybe_record_repetition(
+                        request_id,
+                        req_data,
+                        generated_token,
+                        completion_tokens,
+                        retry_count,
+                        reported_cached,
+                    )
+
+                # 抓取/结巴检测是同步 CPU+文件 IO，放线程里，别阻塞事件循环。
+                try:
+                    await asyncio.shield(asyncio.to_thread(_finish_observability))
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("req=%s observability flush failed", request_id)
+
+                elapsed = time.time() - request_start
+                ttft = (first_chunk_at - request_start) if (stream_flag and first_chunk_at) else None
+                prefill_elapsed = prefill_done - request_start
+                metrics.observe_request(api, stream_flag, status_label, elapsed, ttft, prefill_elapsed)
                 logger.info(
-                    "req=%s api=%s done: stream=%s tokens=%d retries=%d reported_cached=%d elapsed=%.2fs",
+                    "req=%s ip=%s api=%s done: stream=%s status=%s tokens=%d retries=%d "
+                    "reported_cached=%d prefill=%.2fs ttft=%.2fs elapsed=%.2fs",
                     request_id,
+                    client_ip,
                     api,
                     stream_flag,
+                    status_label,
                     completion_tokens,
                     retry_count,
                     reported_cached,
-                    time.time() - request_start,
+                    prefill_elapsed,
+                    ttft if ttft is not None else -1.0,
+                    elapsed,
                 )
 
-        media_type = "text/event-stream; charset=utf-8" if stream_flag else "application/json"
-        return StreamingResponse(generate_stream(), media_type=media_type)
+        if not stream_flag:
+            # 非流式先整包收完，返回真实 Content-Length / 状态码，而不是 chunked。
+            try:
+                body = b"".join([chunk async for chunk in generate_stream()])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("req=%s non-stream generation failed", request_id)
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": {
+                            "message": "Decode stream failed before completion",
+                            "type": "upstream_error",
+                            "code": "decode_stream_failed",
+                        }
+                    },
+                )
+            if not body:
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "error": {
+                            "message": "Decode backend returned an empty response",
+                            "type": "upstream_error",
+                            "code": "empty_decode_response",
+                        }
+                    },
+                )
+            return Response(content=body, media_type="application/json")
+
+        return StreamingResponse(
+            generate_stream(), media_type="text/event-stream; charset=utf-8"
+        )
     except httpx.HTTPStatusError as e:
         release()
         try:
@@ -895,17 +1013,34 @@ async def handle_models():
 @app.get("/healthcheck")
 async def healthcheck():
     rt = get_runtime()
-    return {
-        "status": "ok",
+    ready = rt.ready_prefill and rt.ready_decode
+    payload = {
+        "status": "ok" if ready else "degraded",
         "prefill_instances": 1,
         "decode_instances": 1,
+        "ready_prefill": rt.ready_prefill,
+        "ready_decode": rt.ready_decode,
         "active_requests": rt.active_requests,
         "total_requests": rt.total_requests,
     }
+    # 后端未就绪时返回 503，让 LB / compose healthcheck 不再把流量打进来拿 503。
+    return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+
+@app.get("/metrics")
+async def metrics_endpoint():
+    rendered = metrics.render()
+    if rendered is None:
+        return JSONResponse(status_code=404, content={"error": "metrics disabled"})
+    payload, content_type = rendered
+    return Response(content=payload, media_type=content_type)
 
 
 @app.post("/reset_prefix_cache")
 async def reset_prefix_cache(request: Request):
+    if RESET_TOKEN:
+        if request.headers.get("authorization", "") != f"Bearer {RESET_TOKEN}":
+            return JSONResponse(status_code=401, content={"error": "unauthorized"})
     rt = get_runtime()
     params = dict(request.query_params)
     failures = []
@@ -929,8 +1064,17 @@ def main() -> None:
     args = get_args()
     setup_logging(args.log_level)
     # 关掉 uvicorn 的 access log：/healthcheck 每 5-15 秒一次会把日志刷满，
-    # 真正的请求生命周期日志由本模块的 logger 输出（req=... phase_...）。
-    uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+    # 真正的请求生命周期日志由本模块的 logger 输出（req=... prefill=... ttft=...）。
+    # graceful shutdown：滚动重启时给在途请求最多 30s 收尾。
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        access_log=False,
+        timeout_graceful_shutdown=30,
+        timeout_keep_alive=30,
+        backlog=2048,
+    )
 
 
 if __name__ == "__main__":
