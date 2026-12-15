@@ -58,6 +58,9 @@ root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段
 3. `chmod -R a+rX /usr/local/Ascend/cann-*/opp/vendors`：QLI 等 vendor op 库在
    `LD_LIBRARY_PATH` 里，镜像里目录是 750 root，非 root 读不到会 EACCES。
 4. 建 `/ascend/log` 并 chown：CANN 默认日志目录，非 root 无法在 `/` 下新建。
+5. `chmod a+r /etc/hccn.conf`：宿主机 bind mount 的 `root:root 640` 文件，
+   Mooncake AdxlEngine/HIXL `GetDeviceIp` 要读，非 root 打不开会报
+   `Failed to open file:/etc/hccn.conf` → `AdxlEngine ... status: 503900`。
 
 宿主机配置 `hosts/<h>/.env`：`ENGINE_UID=1500`（专用 vllm 账号）+
 `ENGINE_GID=<宿主机 HwHiAiUser 组 id>`。

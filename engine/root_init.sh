@@ -9,6 +9,9 @@
 #   3. 放开 /usr/local/Ascend/cann*/opp/vendors 的读权限：QLI 等 vendor op 库
 #      在 LD_LIBRARY_PATH 里，非 root 读不到（目录 750 root）会 EACCES。
 #   4. 建 /ascend/log 并 chown：CANN 默认日志目录，非 root 无法在 / 下新建。
+#   5. 放开 /etc/hccn.conf 读权限（宿主机 bind mount，root:root 640）：Mooncake
+#      AdxlEngine / HIXL 的 GetDeviceIp 要读它，非 root 报
+#      "Failed to open file:/etc/hccn.conf" -> status 503900。
 # 之后 umask 002 + setpriv 降权运行真正的入口。
 #
 # ENGINE_UID  = 宿主机专用 vllm 服务账号（scripts/setup-vllm-user.sh 创建，默认 1500）
@@ -43,6 +46,9 @@ if [[ "$(id -u)" == "0" ]]; then
   done
   mkdir -p /ascend/log
   chown -R "${ENGINE_UID}:${ENGINE_GID}" /ascend
+  if [[ -f /etc/hccn.conf ]]; then
+    chmod a+r /etc/hccn.conf
+  fi
 fi
 umask 002
 export HOME="${ENGINE_HOME:-/root}"
