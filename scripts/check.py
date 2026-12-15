@@ -378,8 +378,11 @@ def probe_compile_cache(real: dict[str, str], rt: dict[str, str], errors: list[s
 
     def fix_stamp_perms() -> None:
         try:
-            os.chmod(stamp_file, 0o664)
-            if engine_gid.isdigit() and os.stat(stamp_file).st_gid != int(engine_gid):
+            st = os.stat(stamp_file)
+            cur_mode = st.st_mode & 0o777
+            if cur_mode != 0o664:
+                os.chmod(stamp_file, 0o664)
+            if engine_gid.isdigit() and st.st_gid != int(engine_gid):
                 os.chown(stamp_file, -1, int(engine_gid))
         except OSError as exc:
             print(f"WARN: 无法设置编译戳 {stamp_file} 权限: {exc}", file=sys.stderr)
