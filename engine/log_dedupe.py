@@ -7,10 +7,12 @@ vLLM 每个 TP rank 起一个 Worker_* 进程，各自会打印相同的 INFO/WA
 带 ``(Worker_TPx_EPx pid=N)`` 前缀。本脚本作为 supervisor 以合并后的
 stdout/stderr 运行引擎、转发信号并传递退出码。
 
-Worker 行去掉前缀与时间戳后按「出现次数」去重：首次输出并登记；同一消息再次
-出现即抑制；当计数达到预期的 Worker 进程数（``LOG_DEDUPE_RANKS``，脚本导出
-为 TP）时删除该 key 释放内存，下一轮同样的行重新按首次输出。只为永不凑齐
-rank 次的唯一行保留一个 LRU 上限兜底。
+Worker 行去掉前缀与时间戳后按「rank 集合」去重：记录每个消息已出现过的
+worker 身份（Worker_TPx_EPx / VllmWorker-N），每个 rank 只放行第一次，同一
+rank 反复打印同一消息不会消耗其他 rank 的次数；当见过的不同 rank 数达到
+预期的 Worker 进程数（``LOG_DEDUPE_RANKS``，脚本导出为 TP）时删除该 key
+释放内存，下一轮同样的行重新按首次输出。只为永不凑齐全部 rank 的唯一行保留
+一个 LRU 上限兜底。
 
 ERROR/CRITICAL 级别和 Traceback/异常文本永远原样输出（报错时各 rank 的消息
 都看得到）。去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
@@ -27,7 +29,7 @@ RAW_MAX_BYTES = 100 * 1024 * 1024
 # 只为「凑不齐全部 rank 次的唯一行」兜底：LRU 上限，避免 pending 无限增长
 MAX_PENDING = 65536
 PREFIX_RE = re.compile(
-    r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=\d+\) (.*)$"
+    r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=(\d+)\) (.*)$"
 )
 TS_RE = re.compile(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
 ERROR_RE = re.compile(
@@ -126,9 +128,10 @@ def main(argv: list[str]) -> int:
     except ValueError:
         ranks = 0
     dedupe_enabled = ranks != 1
-    # 已输出、等待其余 rank 补齐的 key -> 出现次数。达到 ranks 次就删掉该 key
+    # 已输出、等待其余 rank 补齐的 key -> 已见过该消息的 worker 身份集合。
+    # 同一 rank 反复打印不会增加集合大小；凑齐 ranks 个不同 worker 就删 key
     # 释放内存；后续同消息再次出现（下一阶段）重新按首次输出。
-    pending: OrderedDict[str, int] = OrderedDict()
+    pending: OrderedDict[str, set[str]] = OrderedDict()
     suppressed = 0
     filtered_noise = 0
     skip_warning_source = False
@@ -147,18 +150,21 @@ def main(argv: list[str]) -> int:
                     continue
             match = PREFIX_RE.match(line)
             if dedupe_enabled and match and not ERROR_RE.search(line):
-                key = TS_RE.sub("", match.group(2)).strip()
-                count = pending.get(key)
-                if count is not None:
+                key = TS_RE.sub("", match.group(3)).strip()
+                source = match.group(1)
+                if source == "Worker":
+                    source = f"Worker:{match.group(2)}"
+                seen_sources = pending.get(key)
+                if seen_sources is not None:
                     suppressed += 1
-                    count += 1
-                    if ranks > 0 and count >= ranks:
-                        del pending[key]
-                    else:
-                        pending[key] = count
-                        pending.move_to_end(key)
+                    if source not in seen_sources:
+                        seen_sources.add(source)
+                        if ranks > 0 and len(seen_sources) >= ranks:
+                            del pending[key]
+                        else:
+                            pending.move_to_end(key)
                     continue
-                pending[key] = 1
+                pending[key] = {source}
                 if len(pending) > MAX_PENDING:
                     pending.popitem(last=False)
             out.write(line + "\n")
