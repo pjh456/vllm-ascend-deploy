@@ -9,10 +9,11 @@ stdout/stderr 运行引擎、转发信号并传递退出码。
 
 Worker 行去掉前缀与时间戳后按「rank 集合」去重：记录每个消息已出现过的
 worker 身份（Worker_TPx_EPx / VllmWorker-N），每个 rank 只放行第一次，同一
-rank 反复打印同一消息不会消耗其他 rank 的次数；当见过的不同 rank 数达到
-预期的 Worker 进程数（``LOG_DEDUPE_RANKS``，脚本导出为 TP）时删除该 key
-释放内存，下一轮同样的行重新按首次输出。只为永不凑齐全部 rank 的唯一行保留
-一个 LRU 上限兜底。
+rank 反复打印同一消息不会消耗其他 rank 的次数；见过全部 ``LOG_DEDUPE_RANKS``
+（脚本导出为 TP）个不同 worker 后标记为完成，后续重复不再输出。key 做归一化
+（rank/TP/EP/NPU 编号、hex hash、数字/耗时/显存等变量折叠成 N），所以不同
+rank 仅数值不同的同一模板也只留一份。已完成/未完成的 key 共用有界 LRU
+（``MAX_SEEN``），内存恒定；原始日志保留全部行。
 
 ERROR/CRITICAL 级别和 Traceback/异常文本永远原样输出（报错时各 rank 的消息
 都看得到）。去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
@@ -26,12 +27,33 @@ import sys
 from collections import OrderedDict
 
 RAW_MAX_BYTES = 100 * 1024 * 1024
-# 只为「凑不齐全部 rank 次的唯一行」兜底：LRU 上限，避免 pending 无限增长
-MAX_PENDING = 65536
+# 已完成/未完成消息 key 共用的 LRU 上限，避免去重表无限增长（内存恒定）。
+MAX_SEEN = 65536
+MISSING = object()
 PREFIX_RE = re.compile(
     r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=(\d+)\) (.*)$"
 )
 TS_RE = re.compile(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
+# 跨 rank 只差 rank/NPU 编号、hash、耗时/显存数字的同一模板归一成同一个 key。
+RANK_RE = re.compile(r"\b(?:TP|EP|DP|PP|PCP|ETP|DCP)?\s*rank\s*[=:]?\s*\d+(?:/\d+)?", re.I)
+RANK_UNDERSCORE_RE = re.compile(r"\brank[_\s]+\d+(?:[_\s]+\d+)*", re.I)
+TP_EP_RE = re.compile(r"\b(TP|EP)\d+\b", re.I)
+NPU_RE = re.compile(r"\bNPU\s*\d+\b", re.I)
+HEX_RE = re.compile(r"\b[0-9a-f]{8,}\b")
+NUM_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?")
+
+
+def normalize_key(msg: str) -> str:
+    s = TS_RE.sub("", msg).strip()
+    s = RANK_RE.sub("rank_N", s)
+    s = RANK_UNDERSCORE_RE.sub("rank_N", s)
+    s = TP_EP_RE.sub(lambda m: m.group(1).upper() + "N", s)
+    s = NPU_RE.sub("NPU_N", s)
+    s = HEX_RE.sub("H", s)
+    s = NUM_RE.sub("N", s)
+    return s.strip()
+
+
 ERROR_RE = re.compile(
     r"Traceback \(most recent call last\)|"
     r"\b(?:ERROR|CRITICAL|FATAL)\b|"
@@ -133,10 +155,9 @@ def main(argv: list[str]) -> int:
     except ValueError:
         ranks = 0
     dedupe_enabled = ranks != 1
-    # 已输出、等待其余 rank 补齐的 key -> 已见过该消息的 worker 身份集合。
-    # 同一 rank 反复打印不会增加集合大小；凑齐 ranks 个不同 worker 就删 key
-    # 释放内存；后续同消息再次出现（下一阶段）重新按首次输出。
-    pending: OrderedDict[str, set[str]] = OrderedDict()
+    # key -> 已见过该消息的 worker 身份集合；见过全部 ranks 个不同 worker 后
+    # 置 None 标记完成（后续重复一律抑制）。整体按 LRU 限制在 MAX_SEEN 内。
+    seen: OrderedDict[str, set[str] | None] = OrderedDict()
     suppressed = 0
     filtered_noise = 0
     skip_warning_source = False
@@ -155,23 +176,22 @@ def main(argv: list[str]) -> int:
                     continue
             match = PREFIX_RE.match(line)
             if dedupe_enabled and match and not ERROR_RE.search(line):
-                key = TS_RE.sub("", match.group(3)).strip()
+                key = normalize_key(match.group(3))
                 source = match.group(1)
                 if source == "Worker":
                     source = f"Worker:{match.group(2)}"
-                seen_sources = pending.get(key)
-                if seen_sources is not None:
+                entry = seen.get(key, MISSING)
+                if entry is not MISSING:
                     suppressed += 1
-                    if source not in seen_sources:
-                        seen_sources.add(source)
-                        if ranks > 0 and len(seen_sources) >= ranks:
-                            del pending[key]
-                        else:
-                            pending.move_to_end(key)
+                    if entry is not None:
+                        entry.add(source)
+                        if ranks > 0 and len(entry) >= ranks:
+                            seen[key] = None
+                        seen.move_to_end(key)
                     continue
-                pending[key] = {source}
-                if len(pending) > MAX_PENDING:
-                    pending.popitem(last=False)
+                seen[key] = {source}
+                if len(seen) > MAX_SEEN:
+                    seen.popitem(last=False)
             out.write(line + "\n")
             out.flush()
     finally:
