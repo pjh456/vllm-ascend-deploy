@@ -128,6 +128,30 @@ def resolve_remote_sha(repo: str, ref: str, proxy: str) -> str | None:
     return parts[0] if parts else None
 
 
+def make_world_readable(key: str, path: str) -> None:
+    """引擎以非 root 账号运行；模型文件若是 0600（如 quant_model_weights-*.safetensors），
+    加载时会 FileNotFoundError。就地补 other 读/遍历位。"""
+    import stat
+
+    need = False
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            p = os.path.join(dirpath, name)
+            try:
+                mode = os.stat(p).st_mode
+            except OSError:
+                continue
+            bits = stat.S_IMODE(mode)
+            if not (bits & 0o004) or (stat.S_ISDIR(mode) and not (bits & 0o001)):
+                need = True
+                break
+        if need:
+            break
+    if need:
+        subprocess.run(["chmod", "-R", "a+rX", path], check=False)
+        print(f"chmod -R a+rX {path}（引擎非 root 账号要读 {key}）")
+
+
 def ensure_vllm_user(real: dict[str, str], errors: list[str]) -> None:
     """ENGINE_UID 在宿主机没有对应账号时就地创建。
 
@@ -269,6 +293,8 @@ def main() -> int:
             errors.append(f"{key} 路径不存在: {path}")
         if model_root and not path.startswith(model_root.rstrip(os.sep) + os.sep):
             errors.append(f"{key} 不在 MODEL_ROOT={model_root} 之下，容器内不可见")
+        elif os.path.isdir(path):
+            make_world_readable(key, path)
 
     required_json = set(JSON_FILES) if mode == "pd" else set()
 

@@ -76,7 +76,9 @@ HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 roo
 注意部署仓库本身要对 vllm 账号可读（`/opt/vllm` 是仓库的只读挂载）：
 `chmod -R a+rX ~/vllm-ascend-deploy`。`make init` 生成的 hosts/<host>/ 已自带；
 存量目录（rsync 时代建的）权限可能是 750，降权后 `cat kv-p.json` 会
-Permission denied。
+Permission denied。模型目录同理：下载的 `quant_model_weights-*.safetensors`
+可能是 0600，降权后加载报 FileNotFoundError；`check.py` 会在 `MODEL`/`DRAFT`
+下发现 other 不可读条目时自动 `chmod -R a+rX`。
 
 torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分支一动
 就跨 commit 复用，npugraph_ex 会炸 `too many values to unpack`。戳机制兜底：
