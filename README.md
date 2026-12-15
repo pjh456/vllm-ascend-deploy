@@ -107,7 +107,14 @@ stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退�
 去重前的全量原始行另落盘到 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`
 （容器内 `/root/.cache/vllm-logs`，宿主可见、容器重建后仍在），单文件超
 100MB 轮转一份 `.1`。`LOG_DEDUPE_RAW_DIR` 可改目录，置空关闭落盘；只有
-stdout 受去重影响。
+stdout 受去重影响。stdout 另外过滤两类噪音（raw 日志仍全量保留）：第三方库的
+Python `FutureWarning`（torch_npu 导入时插入 once/FutureWarning 过滤器会盖掉
+`PYTHONWARNINGS=ignore::FutureWarning`）和部署侧 `VLLM_*` 配置变量触发的
+`Unknown vLLM environment variable detected` 警告。
+
+root 阶段还会建 `/home/vllm`（CANN 日志 `~/ascend/log` 的父目录，否则会报
+`[LOG_WARNING] can not create directory ... /home/vllm/ascend/log`）和
+`/var/log/memfabric_hybrid`（MemCache ptracer，否则 errno 13）。
 
 FutureWarning 刷屏（triton/cann 弃用提示）在 `env/common.env` 用
 `PYTHONWARNINGS=ignore::FutureWarning` 压掉。

@@ -35,6 +35,18 @@ ERROR_RE = re.compile(
     r"\b(?:ERROR|CRITICAL|FATAL)\b|"
     r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b"
 )
+# Python warnings 的 FutureWarning（triton/torch_npu 等第三方库弃用提示）：
+# torch_npu 导入时在 warnings.filters 头部插入 once/FutureWarning，会盖掉
+# PYTHONWARNINGS=ignore::FutureWarning；stdout 这里丢掉，raw 日志仍保留全量。
+FUTURE_WARN_RE = re.compile(r":\s*FutureWarning:\s")
+# 部署侧配置变量（hosts/.env、runtime.env）被 compose env_file 带进容器，
+# vLLM 会对每个不认识的 VLLM_* 变量打一条 Unknown 警告；只静音这份固定名单。
+DEPLOY_ENV_WARN_RE = re.compile(
+    r"Unknown vLLM environment variable detected: "
+    r"(?:VLLM_IMAGE|VLLM_ASCEND_BRANCH|VLLM_ASCEND_REPO|VLLM_ASCEND_PIN_REQUIRED|"
+    r"VLLM_ASCEND_FETCH_PROXY|VLLM_FETCH_PROXY|VLLM_ASCEND_MC_GET_RETRIES|"
+    r"VLLM_ASCEND_MC_GET_RETRY_BASE_MS)\b"
+)
 
 
 class RawLog:
@@ -118,10 +130,21 @@ def main(argv: list[str]) -> int:
     # 释放内存；后续同消息再次出现（下一阶段）重新按首次输出。
     pending: OrderedDict[str, int] = OrderedDict()
     suppressed = 0
+    filtered_noise = 0
+    skip_warning_source = False
     try:
         for raw in child.stdout:
             line = raw.decode("utf-8", "replace").rstrip("\n")
             raw_log.write(line)
+            if FUTURE_WARN_RE.search(line) or DEPLOY_ENV_WARN_RE.search(line):
+                skip_warning_source = bool(FUTURE_WARN_RE.search(line))
+                filtered_noise += 1
+                continue
+            if skip_warning_source:
+                skip_warning_source = False
+                if line[:1] in (" ", "\t"):
+                    filtered_noise += 1
+                    continue
             match = PREFIX_RE.match(line)
             if dedupe_enabled and match and not ERROR_RE.search(line):
                 key = TS_RE.sub("", match.group(2)).strip()
@@ -145,14 +168,11 @@ def main(argv: list[str]) -> int:
         raw_log.close()
     if rc < 0:
         rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
-    if suppressed:
-        out.write(f"[log-dedupe] suppressed {suppressed} duplicate worker log line(s)\n")
-        out.flush()
-    return rc
-    if rc < 0:
-        rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
-    if suppressed:
-        out.write(f"[log-dedupe] suppressed {suppressed} duplicate worker log line(s)\n")
+    if suppressed or filtered_noise:
+        out.write(
+            f"[log-dedupe] suppressed {suppressed} duplicate worker log line(s), "
+            f"filtered {filtered_noise} noisy warning line(s)\n"
+        )
         out.flush()
     return rc
 

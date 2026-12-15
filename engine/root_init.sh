@@ -13,6 +13,8 @@
 #      宿主机文件是 root:root 640，Mooncake AdxlEngine / HIXL 的 GetDeviceIp
 #      要读它，非 root 直接读宿主机挂载会报 "Failed to open file:/etc/hccn.conf"
 #      -> status 503900。
+#   6. 建 /home/vllm（CANN 日志 ~/ascend/log 的父目录，否则 [LOG_WARNING]）
+#      和 /var/log/memfabric_hybrid（MemCache ptracer，否则 errno 13）。
 # 之后 umask 002 + setpriv 降权运行真正的入口。
 #
 # ENGINE_UID  = 宿主机专用 vllm 服务账号（scripts/setup-vllm-user.sh 创建，默认 1500）
@@ -47,6 +49,13 @@ if [[ "$(id -u)" == "0" ]]; then
   done
   mkdir -p /ascend/log
   chown -R "${ENGINE_UID}:${ENGINE_GID}" /ascend
+  # 账号 home 目录：CANN 日志按 passwd home 拼 ~/ascend/log，父目录不存在会报
+  # [LOG_WARNING] can not create directory ... /home/vllm/ascend/log。
+  mkdir -p /home/vllm/ascend/log
+  chown -R "${ENGINE_UID}:${ENGINE_GID}" /home/vllm
+  # MemCache/Memfabric ptracer 日志目录：非 root 无法在 /var/log 下新建。
+  mkdir -p /var/log/memfabric_hybrid
+  chown -R "${ENGINE_UID}:${ENGINE_GID}" /var/log/memfabric_hybrid
   # 宿主机 /etc/hccn.conf 是 bind mount 的同一 inode，直接 chmod 会改掉宿主机
   # 文件权限。compose 把它只读挂到 /etc/hccn.conf.host，这里复制成容器内 0644
   # 的 /etc/hccn.conf，宿主机文件保持原样。
