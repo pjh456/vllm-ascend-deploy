@@ -106,6 +106,11 @@ build_args() {
     case " $SKIP_KEYS " in *" $suffix "*) continue ;; esac
     _add "$suffix" "${!name}"
   done < <(env | cut -d= -f1 | sort)
+
+  # vLLM #24945: image understanding breaks when device normalization runs.
+  if [[ "${COMMON_MM_DEVICE_DO_NORMALIZE:-true}" == "false" ]]; then
+    ARGS+=("--no-mm-device-do-normalize")
+  fi
 }
 
 # 取派生值（如 capture 尺寸）：<prefix>_SUFFIX > COMMON_SUFFIX > SUFFIX
