@@ -87,6 +87,18 @@ torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分�
 目录并重写戳；ls-remote 失败只警告、不清缓存。`engine/common.sh` 里有同格式的
 容器内兜底探针，覆盖 `up-service`/手动 restart 绕开 check 的场景。
 
+## 日志去重
+
+vLLM 每个 TP rank 一个 `Worker_*` 进程，各自打印相同的 INFO/WARNING 日志
+（前缀 `(Worker_TPx_EPx pid=...)`），容器日志被刷成 TP 份。`engine/log_dedupe.py`
+包在 `vllm serve` 外层（prefill/decode/single 共用）：作为 supervisor 合并
+stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退出码；Worker
+行去掉前缀与时间戳后 20s 窗口内重复的只留第一份，`ERROR`/`CRITICAL`/Traceback/
+`*Error*`/`*Exception*` 永不抑制（报错时各 rank 的消息都保留）。
+
+FutureWarning 刷屏（triton/cann 弃用提示）在 `env/common.env` 用
+`PYTHONWARNINGS=ignore::FutureWarning` 压掉。
+
 ## 文档
 
 - [架构与仓库结构](docs/architecture.md)：PD / 单实例拓扑、PD Proxy 实现与目录说明。
