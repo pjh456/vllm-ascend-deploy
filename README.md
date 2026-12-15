@@ -46,20 +46,27 @@ make logs HOST=node1
 ## 缓存属主与编译缓存探针
 
 引擎/router 容器不再以 root 运行最终进程：`engine/root_init.sh` 在容器内做
-root 阶段（chown 镜像自带的 `/vllm-workspace`、`/root`、`/workspace`），然后
-`setpriv` 降权到专用 `vllm` 服务账号。宿主机一次性初始化：
+root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段做四件事：
 
-```bash
-scripts/setup-vllm-user.sh    # 创建 vllm 用户（uid 1500）
-# 然后 hosts/<h>/.env：
-#   ENGINE_UID=1500
-#   ENGINE_GID=<宿主机 HwHiAiUser 组 id>
-```
+1. **给 `ENGINE_UID` 补 `/etc/passwd`/`/etc/group` 条目**（容器内，镜像里只有
+   root 等账号）。HCCP 的 `NetCommGetSelfHome()` 用 `getpwuid(getuid())` 取运行
+   用户，查不到直接返回 `-EINVAL`，HCCL 随后报 `ra init failed,return[19]
+   devicePhyId_[0], nicPosition[0]` / `hcclGetRootInfo ... error code is 19`
+   （与 vllm-ascend#9490 一致；`USER`/`HOME` 环境变量不顶用，必须能解析 UID）。
+2. chown 镜像自带的 `/vllm-workspace`、`/root`、`/workspace` 给
+   `ENGINE_UID:ENGINE_GID`，否则降权后 `git checkout` 和缓存写入失败。
+3. `chmod -R a+rX /usr/local/Ascend/cann-*/opp/vendors`：QLI 等 vendor op 库在
+   `LD_LIBRARY_PATH` 里，镜像里目录是 750 root，非 root 读不到会 EACCES。
+4. 建 `/ascend/log` 并 chown：CANN 默认日志目录，非 root 无法在 `/` 下新建。
+
+宿主机配置 `hosts/<h>/.env`：`ENGINE_UID=1500`（专用 vllm 账号）+
+`ENGINE_GID=<宿主机 HwHiAiUser 组 id>`。
 
 GID 用 HwHiAiUser 的原因：`/dev/davinci*` 是 HwHiAiUser 660，降权进程靠它开
 NPU 设备；同时 `${CACHE_ROOT}` 下的编译产物（triton/vllm/torch_extensions/
 static-kernel）属主为 vllm:HwHiAiUser 且组可写（umask 002），部署用户都在
 HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 root 容器兜底。
+不需要额外 capabilities（`cap_add: IPC_LOCK` 保持原样）。
 
 账号创建是自动的：`make init` 生成配置时探测 HwHiAiUser gid 写入 `ENGINE_GID`
 并调 `scripts/setup-vllm-user.sh` 建账号；`check.py`（每次 `make up` 必经）
