@@ -96,6 +96,11 @@ stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退�
 行去掉前缀与时间戳后 20s 窗口内重复的只留第一份，`ERROR`/`CRITICAL`/Traceback/
 `*Error*`/`*Exception*` 永不抑制（报错时各 rank 的消息都保留）。
 
+去重前的全量原始行另落盘到 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`
+（容器内 `/root/.cache/vllm-logs`，宿主可见、容器重建后仍在），单文件超
+100MB 轮转一份 `.1`。`LOG_DEDUPE_RAW_DIR` 可改目录，置空关闭落盘；只有
+stdout 受去重影响。
+
 FutureWarning 刷屏（triton/cann 弃用提示）在 `env/common.env` 用
 `PYTHONWARNINGS=ignore::FutureWarning` 压掉。
 

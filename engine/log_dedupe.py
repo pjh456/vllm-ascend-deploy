@@ -12,6 +12,7 @@ ERROR/CRITICAL 级别和 Traceback/异常文本永远原样输出（报错时各
 都看得到）。
 """
 
+import os
 import re
 import signal
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import time
 
 WINDOW_S = 20.0
+RAW_MAX_BYTES = 100 * 1024 * 1024
 PREFIX_RE = re.compile(
     r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=\d+\) (.*)$"
 )
@@ -28,6 +30,48 @@ ERROR_RE = re.compile(
     r"\b(?:ERROR|CRITICAL|FATAL)\b|"
     r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b"
 )
+
+
+class RawLog:
+    """全量原始行（去重前）落盘到宿主可见目录；超限轮转一份 .1。"""
+
+    def __init__(self) -> None:
+        self.path = ""
+        self._fh = None
+        raw_dir = os.environ.get("LOG_DEDUPE_RAW_DIR")
+        if raw_dir is None:
+            raw_dir = "/root/.cache/vllm-logs"
+        if not raw_dir:
+            return
+        tag = os.environ.get("LOG_DEDUPE_TAG", "engine")
+        try:
+            os.makedirs(raw_dir, exist_ok=True)
+            self.path = os.path.join(raw_dir, f"raw-{tag}-{os.getpid()}.log")
+            self._fh = open(self.path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            self.path = ""
+            self._fh = None
+
+    def write(self, line: str) -> None:
+        if self._fh is None:
+            return
+        try:
+            self._fh.write(line + "\n")
+            self._fh.flush()
+            if self._fh.tell() > RAW_MAX_BYTES:
+                self._fh.close()
+                os.replace(self.path, self.path + ".1")
+                self._fh = open(self.path, "a", encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
 
 
 def main(argv: list[str]) -> int:
@@ -58,11 +102,13 @@ def main(argv: list[str]) -> int:
             pass
 
     out = sys.stdout
+    raw_log = RawLog()
     seen: dict[str, float] = {}
     suppressed = 0
     try:
         for raw in child.stdout:
             line = raw.decode("utf-8", "replace").rstrip("\n")
+            raw_log.write(line)
             match = PREFIX_RE.match(line)
             if match and not ERROR_RE.search(line):
                 key = TS_RE.sub("", match.group(2)).strip()
@@ -79,6 +125,13 @@ def main(argv: list[str]) -> int:
             out.flush()
     finally:
         rc = child.wait()
+        raw_log.close()
+    if rc < 0:
+        rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
+    if suppressed:
+        out.write(f"[log-dedupe] suppressed {suppressed} duplicate worker log line(s)\n")
+        out.flush()
+    return rc
     if rc < 0:
         rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
     if suppressed:
