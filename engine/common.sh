@@ -98,6 +98,32 @@ if [[ "${DRY_RUN:-0}" != "1" && -n "${VLLM_ASCEND_BRANCH:-}" ]]; then
     "${VLLM_ASCEND_PIN_REQUIRED:-0}"
 fi
 
+# 编译缓存过期探针：torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend
+# commit，跨 commit 复用会让 npugraph_ex 炸 "too many values to unpack"。
+# make up 前 check.py 已在宿主机做过同一探针；这里是 up-service / 手动 restart
+# 绕开 check 的容器内兜底。P/D 共享同一戳文件，写幂等；wipe 窗口在各自
+# 「写戳 → 起 vllm」之间，不会误删对方正在用的缓存。
+probe_compile_cache() {
+  local va_dir="${VLLM_ASCEND_DIR:-/vllm-workspace/vllm-ascend}"
+  local cache_home="${HOME:-/root}/.cache"
+  local stamp_file="${cache_home}/.vllm-ascend-compile-sha"
+  local va_sha="image-bundled"
+  [[ -d "$va_dir/.git" ]] && va_sha="$(git -C "$va_dir" rev-parse HEAD)"
+  local stamp="${VLLM_IMAGE:-unknown}|${va_sha}"
+  if [[ -n "${VLLM_BRANCH:-}" && -d "${VLLM_DIR:-/vllm-workspace/vllm}/.git" ]]; then
+    stamp="${stamp}|$(git -C "${VLLM_DIR:-/vllm-workspace/vllm}" rev-parse HEAD)"
+  fi
+  [[ -f "$stamp_file" && "$(cat "$stamp_file")" == "$stamp" ]] && return 0
+  echo "[cache] compile stamp changed: $(cat "$stamp_file" 2>/dev/null || echo none) -> ${stamp}; wiping compile caches"
+  rm -rf "${cache_home}/triton" "${cache_home}/vllm" "${cache_home}/torch_extensions"
+  rm -rf /workspace/static_kernel_compile_outputs/.
+  echo "$stamp" > "$stamp_file"
+}
+
+if [[ "${DRY_RUN:-0}" != "1" ]]; then
+  probe_compile_cache
+fi
+
 # 可选：补装镜像未自带的 Python 包（例如 xlite），避免为一个小包重建镜像。
 # 变量按 build_args.sh 的约定解析：
 #   <P|D|S>_EXTRA_PIP_PACKAGES > COMMON_EXTRA_PIP_PACKAGES > EXTRA_PIP_PACKAGES

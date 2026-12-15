@@ -43,6 +43,31 @@ make logs HOST=node1
 
 完整的前置条件、命令说明与运行约束见 [运行与维护](docs/operations.md)。
 
+## 缓存属主与编译缓存探针
+
+引擎/router 容器不再以 root 运行最终进程：`engine/root_init.sh` 在容器内做
+root 阶段（chown 镜像自带的 `/vllm-workspace`、`/root`、`/workspace`），然后
+`setpriv` 降权到专用 `vllm` 服务账号。宿主机一次性初始化：
+
+```bash
+scripts/setup-vllm-user.sh    # 创建 vllm 用户（uid 1500）
+# 然后 hosts/<h>/.env：
+#   ENGINE_UID=1500
+#   ENGINE_GID=<宿主机 HwHiAiUser 组 id>
+```
+
+GID 用 HwHiAiUser 的原因：`/dev/davinci*` 是 HwHiAiUser 660，降权进程靠它开
+NPU 设备；同时 `${CACHE_ROOT}` 下的编译产物（triton/vllm/torch_extensions/
+static-kernel）属主为 vllm:HwHiAiUser 且组可写（umask 002），部署用户都在
+HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 root 容器兜底。
+
+torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分支一动
+就跨 commit 复用，npugraph_ex 会炸 `too many values to unpack`。戳机制兜底：
+`check.py`（`make up` 自动经过）解析 `VLLM_ASCEND_BRANCH`（及可选 `VLLM_BRANCH`）
+的 HEAD，与 `${CACHE_ROOT}/.vllm-ascend-compile-sha` 比对，不一致就清四个编译
+目录并重写戳；ls-remote 失败只警告、不清缓存。`engine/common.sh` 里有同格式的
+容器内兜底探针，覆盖 `up-service`/手动 restart 绕开 check 的场景。
+
 ## 文档
 
 - [架构与仓库结构](docs/architecture.md)：PD / 单实例拓扑、PD Proxy 实现与目录说明。

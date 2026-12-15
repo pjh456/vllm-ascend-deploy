@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -108,6 +110,88 @@ def parse_env(path: str) -> dict[str, str]:
     return out
 
 
+def resolve_remote_sha(repo: str, ref: str, proxy: str) -> str | None:
+    """ls-remote 解析分支 HEAD；失败返回 None（调用方决定跳过还是报错）。"""
+    if not repo or not ref:
+        return None
+    env = dict(os.environ)
+    if proxy:
+        env["https_proxy"] = env["http_proxy"] = proxy
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", repo, ref],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    parts = proc.stdout.split()
+    return parts[0] if parts else None
+
+
+COMPILE_CACHE_DIRS = ("triton", "vllm", "static-kernel", "torch_extensions")
+
+
+def probe_compile_cache(real: dict[str, str], rt: dict[str, str]) -> None:
+    """镜像或 pin 的分支 HEAD 变化时清掉编译图缓存。
+
+    torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，跨
+    commit 复用会让 npugraph_ex 炸 "too many values to unpack"。戳
+    = 镜像|vllm-ascend sha[|vllm sha]，与 engine/common.sh 的容器内兜底探针
+    同格式；不一致时清四个编译目录并重写戳。ls-remote 失败只警告不清。
+    """
+    cache_root = real.get("CACHE_ROOT") or "/data/cache"
+    image = real.get("VLLM_IMAGE") or parse_env(
+        os.path.join(ROOT, "versions.env")
+    ).get("VLLM_IMAGE", "unknown")
+    parts = [image]
+    if (rt.get("VLLM_ASCEND_BRANCH") or "").strip():
+        sha = resolve_remote_sha(
+            rt.get("VLLM_ASCEND_REPO", ""),
+            rt["VLLM_ASCEND_BRANCH"],
+            rt.get("VLLM_ASCEND_FETCH_PROXY", ""),
+        )
+        if sha is None:
+            print("WARN: vllm-ascend ls-remote 失败，本次跳过编译缓存探针", file=sys.stderr)
+            return
+        parts.append(sha)
+    else:
+        parts.append("image-bundled")
+    if (rt.get("VLLM_BRANCH") or "").strip():
+        sha = resolve_remote_sha(
+            rt.get("VLLM_REPO", ""), rt["VLLM_BRANCH"], rt.get("VLLM_FETCH_PROXY", "")
+        )
+        if sha is None:
+            print("WARN: vllm ls-remote 失败，本次跳过编译缓存探针", file=sys.stderr)
+            return
+        parts.append(sha)
+    stamp = "|".join(parts)
+
+    stamp_file = os.path.join(cache_root, ".vllm-ascend-compile-sha")
+    try:
+        old = open(stamp_file, encoding="utf-8").read().strip()
+    except OSError:
+        old = None
+    if old == stamp:
+        return
+
+    for name in COMPILE_CACHE_DIRS:
+        shutil.rmtree(os.path.join(cache_root, name), ignore_errors=True)
+    leftover = [
+        name for name in COMPILE_CACHE_DIRS
+        if os.path.isdir(os.path.join(cache_root, name))
+        and os.listdir(os.path.join(cache_root, name))
+    ]
+    if leftover:
+        # 旧机制留下的 root 属主文件：宿主机用户删不动，借 root 容器清。
+        subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{cache_root}:/cache", image, "rm", "-rf"]
+            + [f"/cache/{name}" for name in leftover]
+        )
+    with open(stamp_file, "w", encoding="utf-8") as fh:
+        fh.write(stamp + "\n")
+    print(f"compile cache: 戳 {old or '无'} -> {stamp}；已清 {', '.join(COMPILE_CACHE_DIRS)}")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("用法: check.py <host>", file=sys.stderr)
@@ -142,6 +226,7 @@ def main() -> int:
 
     rt_tmpl_path = os.path.join(ROOT, "hosts", "runtime.env.example")
     rt_path = os.path.join(conf, "runtime.env")
+    rt = parse_env(rt_path) if os.path.isfile(rt_path) else {}
     if os.path.isfile(rt_tmpl_path):
         rt_tmpl = parse_env(rt_tmpl_path)
         if not os.path.isfile(rt_path):
@@ -151,6 +236,8 @@ def main() -> int:
             missing_rt = sorted(set(rt_tmpl) - set(rt_real))
             if missing_rt:
                 errors.append(f"runtime.env 缺少键: {', '.join(missing_rt)}")
+
+    probe_compile_cache(real, rt)
 
     port_keys = ("S_PORT",) if mode == "single" else PORT_KEYS
     ports = {k: real.get(k, "") for k in port_keys}
