@@ -71,6 +71,13 @@ GID 用 HwHiAiUser 的原因：`/dev/davinci*` 是 HwHiAiUser 660，降权进程
 NPU 设备；同时 `${CACHE_ROOT}` 下的编译产物（triton/vllm/torch_extensions/
 static-kernel）属主为 vllm:HwHiAiUser 且组可写（umask 002），部署用户都在
 HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 root 容器兜底。
+
+缓存复用：缓存键不含运行 uid，缓存目录都是宿主机 bind mount（`/root/.cache`、
+`/workspace/static_kernel_compile_outputs`），容器重建后仍在。root 阶段
+`chown -R /root /workspace` 会跨过 bind mount 把以前 root 属主的缓存一起改成
+vllm 所有，并 `chmod -R g+rwX` 两个缓存目录，因此从 root 切到 vllm 后旧缓存
+仍可读写复用（只有编译戳变化才清）。`.vllm-ascend-compile-sha` 也保持
+`664 vllm:HwHiAiUser`，宿主 `check.py` 和容器内探针都能写。
 不需要额外 capabilities（`cap_add: IPC_LOCK` 保持原样）。
 
 账号创建是自动的：`make init` 生成配置时探测 HwHiAiUser gid 写入 `ENGINE_GID`

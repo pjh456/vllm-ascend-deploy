@@ -42,6 +42,15 @@ if [[ "$(id -u)" == "0" ]]; then
       chmod u+rwx "$d"
     fi
   done
+  # /root/.cache 和 /workspace/static_kernel_compile_outputs 是宿主机 bind mount。
+  # 上面 chown -R 会把老 root 属主的编译缓存一并改成 vllm 所有，vllm 可直接
+  # 复用；再补 group rwX（umask 002 之前创建的目录可能是 755/600），这样在
+  # HwHiAiUser 组里的部署用户也能直接 rm/清理缓存，不需要借 root 容器。
+  for d in /root/.cache /workspace/static_kernel_compile_outputs; do
+    if [[ -d "$d" ]]; then
+      chmod -R g+rwX "$d"
+    fi
+  done
   for d in /usr/local/Ascend/cann-*/opp/vendors; do
     if [[ -d "$d" ]]; then
       chmod -R a+rX "$d"

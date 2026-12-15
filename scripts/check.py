@@ -228,6 +228,11 @@ def probe_compile_cache(real: dict[str, str], rt: dict[str, str]) -> None:
         )
     with open(stamp_file, "w", encoding="utf-8") as fh:
         fh.write(stamp + "\n")
+    try:
+        # 组可写：宿主部署用户（HwHiAiUser 组）和容器内 vllm 账号共用这份戳。
+        os.chmod(stamp_file, 0o664)
+    except OSError:
+        pass
     print(f"compile cache: 戳 {old or '无'} -> {stamp}；已清 {', '.join(COMPILE_CACHE_DIRS)}")
 
 
