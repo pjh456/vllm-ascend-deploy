@@ -51,5 +51,4 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
 fi
 
 export LOG_DEDUPE_TAG=single
-export LOG_DEDUPE_RANKS="$(effective S TP)"
 exec python3 "$(dirname "$0")/log_dedupe.py" -- vllm serve "$MODEL" "${ARGS[@]}"

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""把多 rank Worker 的重复日志去重成一份。
+"""把多 rank / 多进程的重复日志去重成一份。
 
 用法：log_dedupe.py -- <command> [args...]
 
-vLLM 每个 TP rank 起一个 Worker_* 进程，各自会打印相同的 INFO/WARNING 行，
-带 ``(Worker_TPx_EPx pid=N)`` 前缀。本脚本作为 supervisor 以合并后的
-stdout/stderr 运行引擎、转发信号并传递退出码。
+vLLM 每个 TP rank 起一个 Worker_* 进程，会打印相同或仅数值不同（rank/NPU 编号、
+耗时、显存、端口、pid/tid 等）的日志；部分 C++ 组件 / vllm-ascend logger 甚至
+不带进程前缀。本脚本作为 supervisor 以合并后的 stdout/stderr 运行引擎、转发
+信号并传递退出码。
 
-Worker 行去掉前缀与时间戳后按「rank 集合」去重：记录每个消息已出现过的
-worker 身份（Worker_TPx_EPx / VllmWorker-N），每个 rank 只放行第一次，同一
-rank 反复打印同一消息不会消耗其他 rank 的次数；见过全部 ``LOG_DEDUPE_RANKS``
-（脚本导出为 TP）个不同 worker 后标记为完成，后续重复不再输出。key 做归一化
-（rank/TP/EP/NPU 编号、hex hash、数字/耗时/显存等变量折叠成 N），所以不同
-rank 仅数值不同的同一模板也只留一份。已完成/未完成的 key 共用有界 LRU
-（``MAX_SEEN``），内存恒定；原始日志保留全部行。
+去重规则：
+- 对**所有**行（不只带 Worker 前缀的行）归一化：去掉进程前缀/时间戳/pid-tid，
+  把 rank/TP/EP/NPU 编号、数字折叠为 N；以归一化后的 key 维护有界 LRU
+  （``MAX_SEEN``）：首次出现输出，重复行抑制。不再按 rank 次数删除 key——删除
+  会让反复打印的同一行在下一轮重新漏出，且无前缀日志（vllm-ascend logger、
+  C++ 组件、tqdm）没有 rank 标识；有界 LRU 已保证内存恒定。
+- tqdm 进度条（``Multi-thread loading shards`` / ``Capturing ...`` / JIT warmup）
+  从 stdout 过滤（raw 日志保留）。
+- Python ``FutureWarning`` 与其源码行、部署侧 ``VLLM_*`` 配置变量触发的
+  ``Unknown vLLM environment variable detected`` 警告过滤。
+- ERROR/CRITICAL/Traceback/异常文本、访问日志/请求日志/吞吐统计永远原样输出。
 
-ERROR/CRITICAL 级别和 Traceback/异常文本永远原样输出（报错时各 rank 的消息
-都看得到）。去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
+去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
 """
 
 import os
@@ -27,32 +31,25 @@ import sys
 from collections import OrderedDict
 
 RAW_MAX_BYTES = 100 * 1024 * 1024
-# 已完成/未完成消息 key 共用的 LRU 上限，避免去重表无限增长（内存恒定）。
+# 归一化 key 的有界 LRU：内存恒定，超限淘汰最旧 key。
 MAX_SEEN = 65536
-MISSING = object()
-PREFIX_RE = re.compile(
-    r"^\((Worker(?:_[A-Za-z0-9_]+)?|VllmWorker-\d+) pid=(\d+)\) (.*)$"
-)
+
+PROC_PREFIX_RE = re.compile(r"^\([^)\r\n]*\s+pid=\d+\)\s*")
+ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
 TS_RE = re.compile(r"\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
-# 跨 rank 只差 rank/NPU 编号、hash、耗时/显存数字的同一模板归一成同一个 key。
+WHEEL_TS_RE = re.compile(r"\[[WIE]\d{4} [^\]\r\n]*\]")
+PID_TID_RE = re.compile(r"\[\d+-\d+\]")
+GLOG_TS_RE = re.compile(r"^[WIE]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+")
+# 跨 rank 只差 rank/NPU 编号、耗时/显存数字的同一模板归一成同一个 key。
 RANK_RE = re.compile(r"\b(?:TP|EP|DP|PP|PCP|ETP|DCP)?\s*rank\s*[=:]?\s*\d+(?:/\d+)?", re.I)
 RANK_UNDERSCORE_RE = re.compile(r"\brank[_\s]+\d+(?:[_\s]+\d+)*", re.I)
+WORKER_TP_RE = re.compile(r"Worker_TP\d+_EP\d+", re.I)
 TP_EP_RE = re.compile(r"\b(TP|EP)\d+\b", re.I)
 NPU_RE = re.compile(r"\bNPU\s*\d+\b", re.I)
-HEX_RE = re.compile(r"\b[0-9a-f]{8,}\b")
 NUM_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?")
-
-
-def normalize_key(msg: str) -> str:
-    s = TS_RE.sub("", msg).strip()
-    s = RANK_RE.sub("rank_N", s)
-    s = RANK_UNDERSCORE_RE.sub("rank_N", s)
-    s = TP_EP_RE.sub(lambda m: m.group(1).upper() + "N", s)
-    s = NPU_RE.sub("NPU_N", s)
-    s = HEX_RE.sub("H", s)
-    s = NUM_RE.sub("N", s)
-    return s.strip()
-
+# tqdm 进度条：匹配到 "... [elapsed<remaining, rate]" 结束，可能粘着下一条日志。
+TQDM_RE = re.compile(r"^.*?\|\s*\d+/\d+\s*\[[^\]\r\n]*\]\s*")
+TQDM_RATE_RE = re.compile(r"(?:it/s|s/it|kernel/s|B/s|/s)")
 
 ERROR_RE = re.compile(
     r"Traceback \(most recent call last\)|"
@@ -71,6 +68,38 @@ DEPLOY_ENV_WARN_RE = re.compile(
     r"VLLM_ASCEND_FETCH_PROXY|VLLM_FETCH_PROXY|VLLM_ASCEND_MC_GET_RETRIES|"
     r"VLLM_ASCEND_MC_GET_RETRY_BASE_MS)\b"
 )
+# 访问日志 / 请求日志 / 吞吐统计（每次请求不同）永远放行，不参与去重。
+NO_DEDUPE_RE = re.compile(
+    r'"\s*(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+/'
+    r'|HTTP/1\.[01]"'
+    r'|\brequest_id\b|\breq[=:]'
+    r'|\btokens?/s\b',
+    re.I,
+)
+
+
+def normalize_key(line: str) -> str:
+    s = PROC_PREFIX_RE.sub("", line)
+    s = ISO_TS_RE.sub("", s)
+    s = TS_RE.sub("", s)
+    s = WHEEL_TS_RE.sub("[WLOG]", s)
+    s = GLOG_TS_RE.sub("GLOG ", s)
+    s = PID_TID_RE.sub("[PID]", s)
+    s = RANK_RE.sub("rank_N", s)
+    s = RANK_UNDERSCORE_RE.sub("rank_N", s)
+    s = WORKER_TP_RE.sub("Worker_TPN_EPN", s)
+    s = TP_EP_RE.sub(lambda m: m.group(1).upper() + "N", s)
+    s = NPU_RE.sub("NPU_N", s)
+    s = NUM_RE.sub("N", s)
+    return s.strip()
+
+
+def strip_progress(seg: str) -> tuple[str, bool]:
+    """若 seg 以 tqdm 进度条开头，返回剩余文本与是否命中进度条。"""
+    m = TQDM_RE.match(seg)
+    if m and TQDM_RATE_RE.search(m.group(0)):
+        return seg[m.end():], True
+    return seg, False
 
 
 class RawLog:
@@ -149,51 +178,51 @@ def main(argv: list[str]) -> int:
 
     out = sys.stdout
     raw_log = RawLog()
-    # 预期的 Worker 进程数（= TP，脚本导出 LOG_DEDUPE_RANKS；兜底 COMMON_TP）。
-    try:
-        ranks = int(os.environ.get("LOG_DEDUPE_RANKS") or os.environ.get("COMMON_TP") or 0)
-    except ValueError:
-        ranks = 0
-    dedupe_enabled = ranks != 1
-    # key -> 已见过该消息的 worker 身份集合；见过全部 ranks 个不同 worker 后
-    # 置 None 标记完成（后续重复一律抑制）。整体按 LRU 限制在 MAX_SEEN 内。
-    seen: OrderedDict[str, set[str] | None] = OrderedDict()
+    seen: OrderedDict[str, None] = OrderedDict()
     suppressed = 0
     filtered_noise = 0
     skip_warning_source = False
     try:
         for raw in child.stdout:
-            line = raw.decode("utf-8", "replace").rstrip("\n")
-            raw_log.write(line)
-            if FUTURE_WARN_RE.search(line) or DEPLOY_ENV_WARN_RE.search(line):
-                skip_warning_source = bool(FUTURE_WARN_RE.search(line))
-                filtered_noise += 1
-                continue
-            if skip_warning_source:
-                skip_warning_source = False
-                if line[:1] in (" ", "\t"):
+            chunk = raw.decode("utf-8", "replace").rstrip("\n")
+            raw_log.write(chunk)
+            # tqdm 用 \r 刷新进度，chunk 里可能有多段甚至粘着下一条日志；
+            # 逐段处理，进度段丢弃，粘在后面的真实日志继续走过滤/去重。
+            for seg in chunk.split("\r"):
+                if not seg:
+                    continue
+                line, was_progress = strip_progress(seg)
+                if was_progress:
+                    filtered_noise += 1
+                    if not line:
+                        continue
+                if FUTURE_WARN_RE.search(line) or DEPLOY_ENV_WARN_RE.search(line):
+                    skip_warning_source = bool(FUTURE_WARN_RE.search(line))
                     filtered_noise += 1
                     continue
-            match = PREFIX_RE.match(line)
-            if dedupe_enabled and match and not ERROR_RE.search(line):
-                key = normalize_key(match.group(3))
-                source = match.group(1)
-                if source == "Worker":
-                    source = f"Worker:{match.group(2)}"
-                entry = seen.get(key, MISSING)
-                if entry is not MISSING:
-                    suppressed += 1
-                    if entry is not None:
-                        entry.add(source)
-                        if ranks > 0 and len(entry) >= ranks:
-                            seen[key] = None
-                        seen.move_to_end(key)
+                if skip_warning_source:
+                    skip_warning_source = False
+                    if line[:1] in (" ", "\t"):
+                        filtered_noise += 1
+                        continue
+                if not line.strip():
+                    out.write(line + "\n")
+                    out.flush()
                     continue
-                seen[key] = {source}
+                if ERROR_RE.search(line) or NO_DEDUPE_RE.search(line):
+                    out.write(line + "\n")
+                    out.flush()
+                    continue
+                key = normalize_key(line)
+                if key in seen:
+                    suppressed += 1
+                    seen.move_to_end(key)
+                    continue
+                seen[key] = None
                 if len(seen) > MAX_SEEN:
                     seen.popitem(last=False)
-            out.write(line + "\n")
-            out.flush()
+                out.write(line + "\n")
+                out.flush()
     finally:
         rc = child.wait()
         raw_log.close()
@@ -201,8 +230,8 @@ def main(argv: list[str]) -> int:
         rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
     if suppressed or filtered_noise:
         out.write(
-            f"[log-dedupe] suppressed {suppressed} duplicate worker log line(s), "
-            f"filtered {filtered_noise} noisy warning line(s)\n"
+            f"[log-dedupe] suppressed {suppressed} duplicate log line(s), "
+            f"filtered {filtered_noise} noisy line(s)\n"
         )
         out.flush()
     return rc

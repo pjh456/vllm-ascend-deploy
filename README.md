@@ -127,15 +127,15 @@ torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分�
 vLLM 每个 TP rank 一个 `Worker_*` 进程，各自打印相同的 INFO/WARNING 日志
 （前缀 `(Worker_TPx_EPx pid=...)`），容器日志被刷成 TP 份。`engine/log_dedupe.py`
 包在 `vllm serve` 外层（prefill/decode/single 共用）：作为 supervisor 合并
-stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退出码；Worker
-行去掉前缀与时间戳、并把变量字段归一化（rank/TP/EP/NPU 编号、hex hash、
-耗时/显存等数字折叠成 `N`）后按「rank 集合」去重：记录每条消息出现过的
-worker 身份（`Worker_TPx_EPx` / `VllmWorker-N`），每个 rank 只放行首次，同一
-rank 反复打印不会消耗其他 rank 的次数；见到 `LOG_DEDUPE_RANKS`（脚本导出为
-effective TP）个不同 worker 后标记完成、后续重复不再输出。已完成与未完成的
-key 共用 65536 条有界 LRU（内存恒定；不是看到第 rank 次就删除，否则同一行
-反复打印会在每轮 rank 凑齐后重新漏出）。`ERROR`/`CRITICAL`/Traceback/
-`*Error*`/`*Exception*` 永不抑制（报错时各 rank 的消息都保留）。
+stdout/stderr 按行转发、转发 SIGTERM/SIGINT/SIGHUP、传递子进程退出码。对
+**所有**输出行（不只带 `(Worker_TP...)` 前缀的行——vllm-ascend logger、C++
+组件日志、tqdm 进度条没有 worker 前缀）统一去重：去掉进程前缀/时间戳/pid-tid，
+把 rank/TP/EP/NPU 编号、耗时/显存/端口等数字折叠成 `N` 得到归一化 key；首次
+出现输出，重复行抑制。key 放在 65536 条有界 LRU（`MAX_SEEN`，内存恒定），
+不再在见到第 rank 次时删除 key（否则反复打印的行会在下一轮重新漏出，且无前缀
+日志没有 rank 标识）。tqdm 进度条从 stdout 过滤（raw 保留）；`ERROR`/
+`CRITICAL`/Traceback/`*Error*`/`*Exception*`、访问/请求日志与吞吐统计永远
+原样输出。
 
 去重前的全量原始行另落盘到 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`
 （容器内 `/root/.cache/vllm-logs`，宿主可见、容器重建后仍在），单文件超
