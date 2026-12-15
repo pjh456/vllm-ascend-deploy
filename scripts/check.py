@@ -308,7 +308,7 @@ def ensure_engine_readable(conf_dir: str, gid_text: str, errors: list[str]) -> N
             return
         try:
             if st.st_gid != gid:
-                os.chgrp(p, gid)
+                os.chown(p, -1, gid)
             mode2 = stat.S_IMODE(os.stat(p).st_mode)
             want = mode2 | 0o040
             if is_dir or (mode2 & 0o111):
@@ -380,7 +380,7 @@ def probe_compile_cache(real: dict[str, str], rt: dict[str, str], errors: list[s
         try:
             os.chmod(stamp_file, 0o664)
             if engine_gid.isdigit() and os.stat(stamp_file).st_gid != int(engine_gid):
-                os.chgrp(stamp_file, int(engine_gid))
+                os.chown(stamp_file, -1, int(engine_gid))
         except OSError as exc:
             print(f"WARN: 无法设置编译戳 {stamp_file} 权限: {exc}", file=sys.stderr)
 
