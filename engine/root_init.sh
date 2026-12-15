@@ -31,6 +31,9 @@ if [[ "$(id -u)" == "0" ]]; then
   for d in /vllm-workspace /root /workspace; do
     if [[ -d "$d" ]]; then
       chown -R "${ENGINE_UID}:${ENGINE_GID}" "$d"
+      # 镜像里 /root 是 550（dr-xr-x---），chown 不改 mode；不补 u+w 则建不了
+      # /root/.config/vllm_ascend（profiling_config 报 Permission denied）。
+      chmod u+rwx "$d"
     fi
   done
   for d in /usr/local/Ascend/cann-*/opp/vendors; do
