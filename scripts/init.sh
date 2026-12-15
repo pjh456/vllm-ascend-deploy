@@ -32,6 +32,9 @@ for f in kv-p.json kv-d.json p-additional.json d-additional.json \
   cp "hosts/${f}.example" "$DST/${f}"
 done
 
+# 引擎容器降权到 vllm 账号（非属主），/opt/vllm 挂载必须全局可读
+chmod -R a+rX "$DST"
+
 sed -i "s/__HOST__/${HOST}/g" "$DST/.env"
 sed -i "s/^COMPOSE_PROJECT_NAME=.*/COMPOSE_PROJECT_NAME=vllm-${HOST//./-}/" "$DST/.env"
 sed -i "s/^STACK_MODE=.*/STACK_MODE=${MODE}/" "$DST/.env"

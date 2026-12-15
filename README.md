@@ -66,6 +66,11 @@ HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 roo
 发现 `ENGINE_UID` 在宿主机没有账号时会就地再建一次（sudo 在终端要密码）。
 手动补建：`scripts/setup-vllm-user.sh [uid]`。
 
+注意部署仓库本身要对 vllm 账号可读（`/opt/vllm` 是仓库的只读挂载）：
+`chmod -R a+rX ~/vllm-ascend-deploy`。`make init` 生成的 hosts/<host>/ 已自带；
+存量目录（rsync 时代建的）权限可能是 750，降权后 `cat kv-p.json` 会
+Permission denied。
+
 torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分支一动
 就跨 commit 复用，npugraph_ex 会炸 `too many values to unpack`。戳机制兜底：
 `check.py`（`make up` 自动经过）解析 `VLLM_ASCEND_BRANCH`（及可选 `VLLM_BRANCH`）
