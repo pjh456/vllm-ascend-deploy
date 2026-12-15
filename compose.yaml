@@ -87,7 +87,7 @@ services:
   prefill:
     <<: *engine
     profiles: ["pd"]
-    entrypoint: ["/bin/bash", "/opt/vllm/engine/prefill.sh"]
+    entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh", "/opt/vllm/engine/prefill.sh"]
     depends_on:
       kv-master:
         condition: service_healthy
@@ -108,7 +108,7 @@ services:
   decode:
     <<: *engine
     profiles: ["pd"]
-    entrypoint: ["/bin/bash", "/opt/vllm/engine/decode.sh"]
+    entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh", "/opt/vllm/engine/decode.sh"]
     depends_on:
       kv-master:
         condition: service_healthy
@@ -132,7 +132,7 @@ services:
   single:
     <<: *engine
     profiles: ["single"]
-    entrypoint: ["/bin/bash", "/opt/vllm/engine/single.sh"]
+    entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh", "/opt/vllm/engine/single.sh"]
     depends_on:
       kv-meta:
         condition: service_healthy
@@ -169,7 +169,11 @@ services:
       - ${STACK_DIR}:/opt/vllm:ro
       - /etc/localtime:/etc/localtime:ro
       - /data/cache/pd-capture:/tmp/pd_capture
+    entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh"]
     environment:
+      # router 没有 env_file，降权变量走 compose 插值（hosts/<h>/.env）。
+      ENGINE_UID: ${ENGINE_UID:-1500}
+      ENGINE_GID: ${ENGINE_GID:-1000}
       LB_PROXY_LOG_FILE: /tmp/pd_proxy.log
       # pd = 自研 P-first proxy（默认）；layerwise = 官方 D-first layerwise proxy
       ROUTER_IMPL: ${ROUTER_IMPL:-pd}
