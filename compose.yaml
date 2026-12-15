@@ -33,7 +33,9 @@ x-engine: &engine
     - /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64
     - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
     - /etc/ascend_install.info:/etc/ascend_install.info
-    - /etc/hccn.conf:/etc/hccn.conf
+    # 宿主机 /etc/hccn.conf 是 root:root 640；挂到一个旁路路径，由
+    # root_init.sh 复制成容器内 0644 的 /etc/hccn.conf（不改宿主机权限）。
+    - /etc/hccn.conf:/etc/hccn.conf.host:ro
     - mmc-shm:/dev/shm
 
 services:
