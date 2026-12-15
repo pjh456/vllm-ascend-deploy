@@ -11,6 +11,8 @@ WorkingDirectory=__STACK_DIR__
 ExecStart=/usr/bin/make up HOST=%i
 ExecStop=/usr/bin/make down HOST=%i
 TimeoutStartSec=1900
+# 必须大于 compose 引擎 stop_grace_period（STOP_GRACE 默认 240s）并留余量
+TimeoutStopSec=300
 
 [Install]
 WantedBy=multi-user.target

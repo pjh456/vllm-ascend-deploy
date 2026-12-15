@@ -6,12 +6,14 @@ x-logging: &logging
     max-size: "${LOG_MAX_SIZE:-100m}"
     max-file: "${LOG_MAX_FILE:-3}"
 
-# 引擎公共部分：进程即 vLLM（PID 1），信号直传，无 supervisor
+# 引擎公共部分：compose init(tini) 作为 PID 1 回收孤儿并转发信号，入口链最终
+# exec log_dedupe.py（轻量 supervisor）再转发给 vLLM 子进程。
 x-engine: &engine
   image: ${VLLM_IMAGE}
   network_mode: host
+  init: true
   restart: "no"
-  stop_grace_period: ${STOP_GRACE:-120s}
+  stop_grace_period: ${STOP_GRACE:-240s}
   cap_add:
     - IPC_LOCK
   ulimits:
@@ -45,6 +47,7 @@ services:
     image: ${VLLM_IMAGE}
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 30s
     logging: *logging
     volumes:
       - ${STACK_DIR}:/opt/vllm:ro
@@ -71,6 +74,7 @@ services:
     image: ${VLLM_IMAGE}
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 30s
     logging: *logging
     volumes:
       - ${STACK_DIR}:/opt/vllm:ro
