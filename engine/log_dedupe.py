@@ -23,6 +23,7 @@ vLLM 每个 TP rank 起一个 Worker_* 进程，会打印相同或仅数值不�
 去重前的全量原始行另外落盘（``LOG_DEDUPE_RAW_DIR``）。
 """
 
+import hashlib
 import os
 import re
 import signal
@@ -92,6 +93,12 @@ def normalize_key(line: str) -> str:
     s = NPU_RE.sub("NPU_N", s)
     s = NUM_RE.sub("N", s)
     return s.strip()
+
+
+def digest_key(line: str) -> bytes:
+    """把归一化 key 压成固定 16 字节摘要：即使日志行很长，LRU 内存也有硬上限。"""
+    norm = normalize_key(line)
+    return hashlib.blake2b(norm.encode("utf-8", "replace"), digest_size=16).digest()
 
 
 def strip_progress(seg: str) -> tuple[str, bool]:
@@ -178,7 +185,7 @@ def main(argv: list[str]) -> int:
 
     out = sys.stdout
     raw_log = RawLog()
-    seen: OrderedDict[str, None] = OrderedDict()
+    seen: OrderedDict[bytes, None] = OrderedDict()
     suppressed = 0
     filtered_noise = 0
     skip_warning_source = False
@@ -213,7 +220,7 @@ def main(argv: list[str]) -> int:
                     out.write(line + "\n")
                     out.flush()
                     continue
-                key = normalize_key(line)
+                key = digest_key(line)
                 if key in seen:
                     suppressed += 1
                     seen.move_to_end(key)
