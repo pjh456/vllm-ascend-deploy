@@ -5,6 +5,7 @@
 ## 前置条件
 
 - 单机 Ascend 910B（8 卡），CANN 与 driver 已正确安装，`npu-smi info` 输出正常。
+- 宿主机存在 `HwHiAiUser` 组与 `/etc/hccn.conf`，部署用户属于 `HwHiAiUser` 组；`make init` / `check.py` 会创建并校验专用 `vllm` 服务账号（`ENGINE_UID`，默认 1500）与设备/缓存权限，详见 [README](../README.md)「缓存属主与编译缓存探针」。
 - Docker Engine 与 Compose v2.20+（需要 `start_interval` 与 `depends_on: service_healthy`）。
 - vLLM Ascend 镜像，版本记录在 `versions.env`。
 - 模型权重；使用投机解码时还需对应的 draft 模型。
@@ -23,7 +24,7 @@
 | `make up-service HOST=node1 SERVICE=router` | 仅重建单个服务，不处理依赖服务 |
 | `make restart-service HOST=node1 SERVICE=router` | 仅重启单个服务，不重新读取配置 |
 | `make router HOST=node1` | 重建 router 服务 |
-| `make perf HOST=node1 ARGS="bench\|profile\|collect\|logstats ..."` | 性能诊断：指标采集、trace、现场取证 |
+| `make perf HOST=node1 ARGS="warmup\|bench\|sweep\|profile\|collect\|logstats ..."` | 性能诊断：预热、指标采集、trace、现场取证 |
 | `make install-unit` | 渲染并安装 systemd 单元（需要 sudo） |
 
 `HOST` 可以包含点号（例如 `1.2`），Makefile 会自动将项目名转换为合法形式（`vllm-1-2`）。
@@ -31,14 +32,16 @@
 ## 启动与关闭语义
 
 - 引擎服务（prefill / decode / single）使用 `restart: "no"`，崩溃后停止，不会无限重启；需要开机自启时使用 `systemd/vllm-stack@.service`。
-- 基础设施与 router 使用 `restart: unless-stopped`，可在秒级启动并独立重启。单实例模式不启动 router 与 Mooncake master；启用 KV 池时仍启动 `kv-meta`。
-- 引擎脚本以 `exec vllm serve ...` 结尾，容器 `PID 1` 即 vLLM，`docker stop` 的信号直接发送给该进程。
-- `stop_grace_period` 不应小于 vLLM 的退出时间，默认 120 秒。
+- 基础设施与 router 使用 `restart: unless-stopped`，可在秒级启动并独立重启。单实例模式不启动 router 与 Mooncake master；`kv-meta` 的 profile 为 `["pd", "single"]` 且 `single` 显式 `depends_on` 它，因此单实例模式总是启动 `kv-meta`（即使不配置 KV 池）。
+- 引擎服务启用 compose `init: true`：Docker 注入的 init（tini）作为容器 `PID 1` 回收孤儿进程并转发信号；入口链最终 `exec python3 log_dedupe.py -- vllm serve ...`，由 `log_dedupe.py` 作为轻量 supervisor 合并/去重日志、转发 SIGTERM/SIGINT/SIGHUP 给 vLLM 子进程并传递退出码（`docker stop` 信号经 tini → `log_dedupe.py` → vLLM 转发）。去重前的原始日志落盘到 `${CACHE_ROOT}/vllm-logs/`。
+- `env/common.env` 为引擎设置 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=60`：仅给 EngineCore/Worker 收到 SIGTERM 后的清理宽限，不改变默认 `--shutdown-timeout=0`（立即 abort 在途请求）的语义。引擎 `stop_grace_period` 默认 240 秒（`${STOP_GRACE:-240s}`），必须大于内部清理宽限；`router`、`kv-meta`、`kv-master` 为 30 秒。
+- 使用 `systemd/vllm-stack@.service` 时，单元内 `TimeoutStopSec=300` 需不小于 `STOP_GRACE` + 余量；修改单元文件后需重新执行 `make install-unit` 并 `systemctl daemon-reload`。
 - 健康检查：
   - `prefill` / `decode`：`curl 127.0.0.1:<port>/health`
-  - `single`：`curl 127.0.0.1:${S_PORT}/health`
-  - `start_interval: 2s`：端口就绪后立即转为健康，`start_period` 仅作为告警上限。
-  - `router` 通过 `depends_on: condition: service_healthy` 等待两个引擎。
+  - `single`：`curl 127.0.0.1:${S_PORT}/health`（compose 中未设 `S_PORT` 时回退 8088）
+  - `router`：`curl http://${BIND_IP}:${ROUTER_PORT}/healthcheck`（就绪 200，否则 503；router 没有 `/health`，访问返回 404）；可用 `/v1/models` 探活
+  - `start_interval` 默认 10s（`HEALTH_START_INTERVAL`）、`interval` 默认 15s（`HEALTH_INTERVAL`）：端口就绪后转为健康；`start_period` 默认 30m，仅作为告警上限。
+  - `single` 通过 `depends_on: condition: service_healthy` 等待 `kv-meta`；`router` 通过 `depends_on: condition: service_healthy` 等待两个引擎。
 
 ## 关键约束
 
@@ -53,7 +56,7 @@
    容器直接使用宿主网络，端口不能重复；监听地址由 `BIND_IP` 决定。
 
 4. **router 与 KV 连接器**
-   使用 `--kv-connector mooncake` 时，`--prefill <url> <port>` 的第二个参数为 bootstrap 端口。部分传输后端（例如 memfabric）握手语义不同，可将其设为 `none`，使 router 直接使用 prefill 响应中的 `kv_transfer_params`。
+   `KV_CONNECTOR` / `KV_BOOTSTRAP_PORT` 等键保留给 `vllm-router`，当前默认的 shim（`shim/pd_proxy.py`）不使用它们，而是直接使用 prefill 响应中的 `kv_transfer_params`。保留的 vllm-router 路径中，使用 `--kv-connector mooncake` 时 `--prefill <url> <port>` 的第二个参数为 bootstrap 端口；部分传输后端（例如 memfabric）握手语义不同，可设为 `none`。`check.py` 仍会校验 `kv-p.json` 的 Mooncake `kv_port` 与 `KV_BOOTSTRAP_PORT`（非空且非 `none` 时）一致。
 
 5. **不要提交真实配置**
    `hosts/*`、`versions.env`、`*.secret.env` 已在 `.gitignore` 中。`git add -f` 会绕过忽略规则，应避免误用。
@@ -62,7 +65,7 @@
    Qwen3.8-Flash-Next 的 51B n-gram 表在该 w4a8 checkpoint 中为 BF16，约 95.4 GiB，通过 `--engram-config '{"cpu_offload":true}'` 放在宿主内存。机器至少需预留 95.4 GiB 加运行余量（建议 128 GB 以上）。`/dev/shm` 与宿主内存是独立的资源，不应相互挤占。单实例启动后 CPU 内存明显上涨属于正常现象。
 
 7. **static kernel 编译缓存必须挂载**
-   `torch_npu` 将 static kernel 的 dump/编译产物与 `static_kernel_cache` 放在 `<cwd>/static_kernel_compile_outputs`。容器默认 cwd 为 `/workspace`，未挂载时每次 `down/up` 都会重新编译。`compose.yaml` 固定 `working_dir: /workspace`，并将 `${STATIC_KERNEL_CACHE_DIR:-${CACHE_ROOT}/static-kernel}` 挂载到该路径；在相同 CANN、设备与算子图下，重启会直接复用缓存 run 包。更换镜像/CANN 版本或算子图变化导致 cache key 变化时会自动 miss；需要强制重编时清空该目录。
+   `torch_npu` 将 static kernel 的 dump/编译产物与 `static_kernel_cache` 放在 `<cwd>/static_kernel_compile_outputs`。容器默认 cwd 为 `/workspace`，未挂载时每次 `down/up` 都会重新编译。`compose.yaml` 固定 `working_dir: /workspace`，并将 `${STATIC_KERNEL_CACHE_DIR:-/data/cache/static-kernel}` 挂载到该路径（默认值不随 `CACHE_ROOT` 变化；`CACHE_ROOT` 非 `/data/cache` 时需显式设置 `STATIC_KERNEL_CACHE_DIR`，且 `check.py` 的编译缓存清理按 `${CACHE_ROOT}/static-kernel` 查找，二者保持一致）；在相同 CANN、设备与算子图下，重启会直接复用缓存 run 包。更换镜像/CANN 版本或算子图变化导致 cache key 变化时会自动 miss；需要强制重编时清空该目录。
    Super kernel 不单独落盘，它与 static kernel 属于同一次 `op_compiler` 调用（`--enable_super_kernel`），产物位于同一 `result_root`，配置也参与 cache key。因此同一挂载同时覆盖两者。只写 `enable_static_kernel=true` 而不写 `enable_super_kernel` 时，vllm-ascend 默认也会打开 super kernel；需显式写 `false` 才能保持关闭。
 
 8. **`/dev/shm` 必须为 P/D 共享卷，不能使用 `shm_size` 隔离**

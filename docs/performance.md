@@ -37,9 +37,10 @@ token 数取自服务端 `usage.completion_tokens`，而非 chunk 数。启用�
 
 ```bash
 cp hosts/profiler.json.example hosts/node1/profiler.json
-# hosts/node1/.env
+# hosts/node1/.env（单实例）
 S_PROFILER_CONFIG=@/opt/vllm/hosts/node1/profiler.json
-make up-service HOST=node1 SERVICE=single     # --profiler-config 仅在重建后生效
+# PD 模式按需配置 P_PROFILER_CONFIG / D_PROFILER_CONFIG（可分别用 profiler-p.json / profiler-d.json）
+make up-service HOST=node1 SERVICE=single     # --profiler-config 仅在重建后生效；PD 用 prefill/decode
 
 make perf HOST=node1 ARGS="profile --input-len 256 --output-len 32 --concurrency 1 --num-prompts 4"
 ```

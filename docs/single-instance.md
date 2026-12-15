@@ -4,7 +4,7 @@
 
 ## 模式说明
 
-`compose.yaml` 中的 `single` 服务位于 `profiles: ["single"]` 下，`STACK_MODE=single` 时激活。PD 相关的 `kv-master` / `kv-meta` / `prefill` / `decode` / `router` 位于 `profiles: ["pd"]` 下，不会启动。
+`compose.yaml` 中的 `single` 服务位于 `profiles: ["single"]` 下，`STACK_MODE=single` 时激活。PD 相关的 `kv-master` / `prefill` / `decode` / `router` 位于 `profiles: ["pd"]` 下，不会启动；`kv-meta` 的 profile 是 `["pd", "single"]`，且 `single` 显式 `depends_on` 它，因此单实例模式仍会启动 `kv-meta`（即使 `S_KV_TRANSFER_CONFIG` 留空）。
 
 ## 切换步骤
 
@@ -24,7 +24,7 @@ make up HOST=node1        # 大模型可增加 UP_TIMEOUT=3600
 |---|---|---|
 | 入口 | `router:8080` | `single:8080`（由 `S_PORT` 决定；不启动 router，不会冲突） |
 | 推理进程 | prefill + decode | 单个 vLLM 进程（prefill/decode 聚合） |
-| KV 基础设施 | Mooncake + MemCache | 可选：MemCache MetaService（`kv_both`） |
+| KV 基础设施 | Mooncake + MemCache | 可选：MemCache KV 池（`kv_both`）；`kv-meta` MetaService 总是随 `single` 启动 |
 | NPU | P/D 各一组 | `S_NPUS` 指定，通常为 8 卡 |
 | 参数前缀 | `P_` / `D_` | `S_`（覆盖 `COMMON_`） |
 
@@ -79,7 +79,7 @@ S_ENGRAM_CONFIG=@/opt/vllm/hosts/node1/engram.json
 S_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/node1/kv-single.json
 MMC_SHM_SIZE=640g
 HEALTH_MAX_WAIT=60m
-STOP_GRACE=180s
+STOP_GRACE=240s
 ```
 
 `runtime.env` 建议补充以下配置，以保证模型加载期间健康检查有足够时间：
@@ -95,8 +95,8 @@ VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 - **投机解码**：默认使用 DFlash2 外部 draft（`SPEC_METHOD=dflash`，`SPEC_TOKENS=6`），脚本会生成 `--speculative-config '{"method":"dflash","model":"...","num_speculative_tokens":6}'`。使用模型自带 MTP 头时，将 `DRAFT` 置空，并设置 `SPEC_METHOD=qwen3_5_mtp`、`SPEC_TOKENS=3`。`SPEC_METHOD=dflash` 且 `DRAFT` 为空时，`make args` 会直接报错。
 - **上下文长度**：`COMMON_MAX_MODEL_LEN=262144` 为模型原生上限，无需 YaRN。8 卡显存紧张时，优先降低 `S_MAX_NUM_SEQS`，再考虑缩短上下文。
 - **前缀缓存**：在 Qwen3.8-Flash-Next 上仍属实验特性。启用 `--enable-prefix-caching` 时必须同时设置 `--mamba-cache-mode align`，并按照实际上下文长度与并发重新验证 NPU 显存。
-- **additional-config**：`s-additional.json.example` 提供 A2/A3 单实例模板（shared expert DP、FlashComm1、CPU 绑定、关闭 fused MC2 等）。A3 可将 `enable_static_kernel` 改为 `true`。当前 vLLM 0.32 的 Qwen4Exp HC 不支持 sequence-parallel MoE，而 Ascend 上的 `enable_flashcomm1` 即 SP MoE 开关；`TP8 + EP` 时必须保持 `enable_flashcomm1: false`，否则会报 `Qwen4Exp HC does not support sequence-parallel MoE`。
-- **KV 池**：`S_KV_TRANSFER_CONFIG` 指向 `kv-single.json`，采用官方 KV Cache Pool 的 PD-Mixed 用法：`AscendStoreConnector` + `kv_role=kv_both` + `backend=memcache`。单实例模式会额外启动 `kv-meta`（MetaService），`mmc-local.conf` 的 `world_size` 不应小于 TP，池大小约为 `rank 数 × dram.size`（例如 8 × 64GB = 512GB）。不需要池时将 `S_KV_TRANSFER_CONFIG` 置空。
+- **additional-config**：`s-additional.json.example` 提供 A2/A3 单实例模板（shared expert DP、FlashComm1、CPU 绑定、关闭 fused MC2 等）。A3 可将 `enable_static_kernel` 改为 `true`。在 vLLM 0.32 基线的 Qwen4Exp HC 上不支持 sequence-parallel MoE，而 Ascend 上的 `enable_flashcomm1` 即 SP MoE 开关；`TP8 + EP` 时必须保持 `enable_flashcomm1: false`，否则会报 `Qwen4Exp HC does not support sequence-parallel MoE`（当前仓库默认镜像已升级到 nightly/vLLM 0.34，迁移该模型前需重新验证）。
+- **KV 池**：`S_KV_TRANSFER_CONFIG` 指向 `kv-single.json`，采用官方 KV Cache Pool 的 PD-Mixed 用法：`AscendStoreConnector` + `kv_role=kv_both` + `backend=memcache`。单实例模式总是启动 `kv-meta`（MetaService，profile `["pd", "single"]` 且 `single` 依赖它），`mmc-local.conf` 的 `world_size` 不应小于 TP，池大小约为 `rank 数 × dram.size`（例如 8 × 64GB = 512GB）。不需要池时将 `S_KV_TRANSFER_CONFIG` 置空（`kv-meta` 仍会运行）。
 - **/dev/shm**：单实例模式同样使用 `mmc-shm`。启用 KV 池时需按池大小预留容量（例如 512GB 池配 `MMC_SHM_SIZE=640g`）；不启用池时约 `128g` 即可。tmpfs 按实际写入计费，上限较大不会立即占用内存。
 - **A2 上的 Union GBSA**：部分 vllm-ascend 版本将 Qwen4Exp prefill 切换到 Union GBSA，依赖 `QsaUnionInputs` 算子。该算子仅注册于 `ascend950` / `ascend910_93`，A2（`ascend910b`）镜像中不可用，会报 `aclnnQsaUnionInputs or aclnnQsaUnionInputsGetWorkspaceSize not in libopapi.so`。A2 环境需在 additional-config 中设置 `"enable_qsa_union_prefill": false`，并使用包含对应修复的 vllm-ascend 分支；A3/A5 可保持默认。
 - **DFlash2**：A2 环境需谨慎使用。文档推荐的 `num_speculative_tokens=6/8` 可能触发上游 QSA ring 断言（capacity 12 无法整除 block 512），只能降至 4；实测 K=4 相比 MTP 慢 21%–32%。A2 环境建议保持 `DRAFT=`、`SPEC_METHOD=qwen3_5_mtp`、`SPEC_TOKENS=3`。

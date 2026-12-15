@@ -7,6 +7,7 @@
 | `make check` 报端口重复 | PD 模式检查 `P_PORT` / `D_PORT` / `ROUTER_PORT` / `METRICS_PORT`；单实例检查 `S_PORT` |
 | 容器启动但 `/health` 一直不通 | 执行 `make logs`；检查模型路径、显存利用率与 capture 配置 |
 | router 未启动 | router 依赖两个引擎 healthy；先检查 `make ps` 与引擎日志 |
+| `curl router:8080/health` 返回 404 | router 没有 `/health`；用 `/healthcheck`（compose 健康检查使用，就绪 200 / 否则 503）或 `/v1/models` 探活 |
 | 单实例启动后内存大幅上涨 | Engram/PLE 处于 CPU offload，该 w4a8 checkpoint 的 BF16 表约 95.4 GiB，宿主内存至少 128 GB；使用 `free -h` 确认未触发 OOM |
 | 单实例报 `SPEC_METHOD=dflash 需要 DRAFT` | 使用模型自带 MTP 时改为 `SPEC_METHOD=qwen3_5_mtp`，并将 `DRAFT` 置空 |
 | 单实例 KV 池未生效 | 确认 `S_KV_TRANSFER_CONFIG` 非空、`kv-meta` 健康、`mmc-local.conf` 的 `world_size` ≥ TP |

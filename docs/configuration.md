@@ -37,8 +37,12 @@
 - `P_` / `D_` / `S_` 同名键覆盖 `COMMON_` 键。
 - 不以上述前缀开头的变量仅作为配置，不生成参数。
 - 无法通过名称推导的参数需要显式映射：`TP`、`SERVED_NAME`、`PREFIX_RETENTION`、`TOOL_PARSER`、`CHAT_TEMPLATE_KWARGS`、`MODEL_LOADER_CONFIG`、`ENABLE_EP`。
-- `NPUS`、`CAPTURE_MODE`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`EXTRA_PIP_PACKAGES` 仅供脚本使用，不生成参数。
-- `compilation-config` 由脚本生成（V2 runner 新字段）：prefill 使用 token 网格 `MAX_NUM_SEQS × (SPEC_TOKENS + 1)`，decode 的 FULL 图使用请求数网格 `1..MAX_NUM_SEQS`；不再手写已弃用的 `cudagraph_capture_sizes`。
+- `NPUS`、`CAPTURE_MODE`、`PREFILL_CAPTURE_TOKENS`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`EXTRA_PIP_PACKAGES` 仅供脚本使用，不生成参数。
+- `compilation-config` 由脚本生成（V2 runner 新字段），不再手写已弃用的 `cudagraph_capture_sizes`：
+  - prefill token 网格优先使用显式配置的 `P_PREFILL_CAPTURE_TOKENS`（逗号分隔，排序去重，支持中文逗号）；未设置时回退为 `(SPEC_TOKENS + 1) × 1..MAX_NUM_SEQS`。`P_CAPTURE_MODE=PIECEWISE` 等 token 图模式下 `check.py` 会对未设置档位给出警告。
+  - `FULL_DECODE_ONLY`：decode 使用请求数网格 `1..MAX_NUM_SEQS`，并显式写入空的 `prefill_cudagraph_capture_token_sizes`。
+  - `FULL` / `FULL_AND_PIECEWISE`：同时生成 prefill token 网格与 decode 请求数网格。
+  - 注：当前 `engine/single.sh` 未向 `compilation_config` 传入第四参数，`S_PREFILL_CAPTURE_TOKENS` 暂不生效（单实例模板默认 `FULL_DECODE_ONLY`；需启用 token 图时待确认/修复脚本）。
 - 单实例模式下 `S_*` 覆盖 `COMMON_*`，例如 `S_MAX_NUM_SEQS` 覆盖 `COMMON_MAX_NUM_SEQS`。
 
 建议在启动前使用 `make args` 预览拼装结果。无法识别的变量会作为 `--flag` 传给 vLLM 并导致启动报错。
@@ -59,11 +63,11 @@ VLLM_ASCEND_BRANCH=deploy/YOUR_BRANCH
 VLLM_ASCEND_FETCH_PROXY=http://YOUR_PROXY:PORT
 ```
 
-容器启动时会先执行 `git fetch` 与 `checkout`，再 `exec vllm`；未设置时直接使用镜像自带版本。镜像版本与分支不一致的典型症状是 DFlash2 / aclgraph 相关的 `Forward context is not set` 断言。
+容器启动时会先执行 `git fetch` 与 `checkout`，再启动 `vllm serve`（入口最终 `exec python3 log_dedupe.py -- vllm serve ...`）；未设置时直接使用镜像自带版本。镜像版本与分支不一致的典型症状是 DFlash2 / aclgraph 相关的 `Forward context is not set` 断言。
 
 固定必须生效的补丁分支时，增加 `VLLM_ASCEND_PIN_REQUIRED=1`，fetch 失败将直接退出，避免静默回退到镜像版本。
 
-vLLM 自身支持相同机制，用于验证上游 PR 或本地补丁。镜像内 `/vllm-workspace/vllm` 为 editable install，`__editable__.vllm-0.33.0+empty.pth` 指向该目录，更换源码后无需重新执行 `pip install`：
+vLLM 自身支持相同机制，用于验证上游 PR 或本地补丁。镜像内 `/vllm-workspace/vllm` 为 editable install，`__editable__.vllm-<版本>+empty.pth` 指向该目录（当前 nightly 镜像内置 vLLM 0.34.0，对应 `0.34.0+empty`，以镜像实际文件为准），更换源码后无需重新执行 `pip install`：
 
 ```bash
 VLLM_REPO=https://github.com/YOUR_ACCOUNT/vllm.git
@@ -75,8 +79,8 @@ VLLM_FETCH_PROXY=http://YOUR_PROXY:PORT
 
 - **仅替换 Python 源码。** `csrc/` 与 `vllm/vllm_flash_attn/` 的编译产物由镜像按自带 commit 预编译。若分支修改了这些目录，启动脚本会输出 `WARN: branch differs from the image build ...`，此时必须重建镜像，否则可能出现 import 失败或 kernel 不匹配。
 - 镜像内 vLLM 为 shallow clone，脚本使用 `--depth=1` 获取目标分支，不会将完整历史拉入容器。
-- 分支的 `pyproject.toml` 版本号不会更新安装元数据（仍为 `0.33.0+empty`）。`vllm_version_is(...)` 等版本判断读取包版本，必要时需通过其他证据确认实际 commit。
-- vLLM 应先于 vllm-ascend 切换，两者版本需匹配。vllm-ascend 的 `main` 同时兼容 vLLM main 与 `v0.33.0` tag，切换到其他上游基线时，插件未覆盖的接口可能报错。
+- 分支的 `pyproject.toml` 版本号不会更新安装元数据（仍为镜像自带版本，例如 `0.34.0+empty`）。`vllm_version_is(...)` 等版本判断读取包版本，必要时需通过其他证据确认实际 commit。
+- vLLM 应先于 vllm-ascend 切换，两者版本需匹配。vllm-ascend 的 `main` 同时兼容上游 main 与发布 tag，切换到其他上游基线时，插件未覆盖的接口可能报错。
 - 容器内访问 GitHub 可能被拦截（典型错误为 `OpenSSL SSL_read: SSL_ERROR_SYSCALL`），此时需配置 `VLLM_FETCH_PROXY`（可与 `VLLM_ASCEND_FETCH_PROXY` 相同）。
 - fetch 失败默认静默回退到镜像版本。验证分支时建议设置 `VLLM_PIN_REQUIRED=1`（vllm-ascend 对应 `VLLM_ASCEND_PIN_REQUIRED=1`），拉取失败时直接退出。
 
@@ -91,7 +95,7 @@ EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
 # D_EXTRA_PIP_PACKAGES=xlite==0.2.0rc5
 ```
 
-容器启动时会在 `exec vllm` 之前将包安装到 `/root/.cache/vllm-ascend/pip/<hash>`（宿主机路径为 `${CACHE_ROOT}/vllm-ascend/pip/<hash>`），并将该目录前置到 `PYTHONPATH`：
+容器启动时会在启动 `vllm serve` 之前将包安装到 `/root/.cache/vllm-ascend/pip/<hash>`（宿主机路径为 `${CACHE_ROOT}/vllm-ascend/pip/<hash>`），并将该目录前置到 `PYTHONPATH`：
 
 - 目录名由 Python 版本、包规格与 `EXTRA_PIP_ARGS` 的哈希生成。相同规格只安装一次，容器重建或重启时直接复用。pip 自身下载缓存不再保留（`--no-cache-dir`），避免与 `CACHE_ROOT` 的权限和生命周期管理冲突。
 - 默认使用 `--no-deps`。镜像已提供完整的 vLLM 环境，该选项可避免 pip 重复安装 `torch`、`numpy` 等依赖。若包依赖不在镜像中，需将依赖一并写入列表，或改用自建镜像。

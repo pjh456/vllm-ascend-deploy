@@ -20,7 +20,7 @@ make init HOST=node1 MODE=single  # 单实例模式
 # 2. 填写 hosts/<host>/ 下的配置
 #    .env / runtime.env / host.yaml / mooncake.json
 #    kv-p.json / kv-d.json / p-additional.json / d-additional.json
-#    单实例还需配置 s-additional.json / engram.json
+#    单实例还需配置 s-additional.json / engram.json / kv-single.json
 #    可叠加 xlite.json 等额外配置（见 docs/configuration.md）
 #    mmc-local.conf / mmc-meta.conf
 
@@ -39,7 +39,7 @@ make ps HOST=node1
 make logs HOST=node1
 ```
 
-`make up` 会根据 `STACK_MODE` 启动对应 profile。PD 模式需等待 prefill 与 decode 的 `/health` 均通过后才启动 router，默认最长等待 30 分钟；单实例模式仅等待 `single` 的 `/health`。
+`make up` 会根据 `STACK_MODE` 启动对应 profile。PD 模式需等待 prefill 与 decode 的 `/health` 均通过后才启动 router（并等待 router 的 `/healthcheck`），默认最长等待 30 分钟；单实例模式等待 `kv-meta` 与 `single` 的 `/health`，不启动 router。
 
 完整的前置条件、命令说明与运行约束见 [运行与维护](docs/operations.md)。
 
