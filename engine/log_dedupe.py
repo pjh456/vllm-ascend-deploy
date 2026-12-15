@@ -59,7 +59,7 @@ class RawLog:
         self._fh = None
         raw_dir = os.environ.get("LOG_DEDUPE_RAW_DIR")
         if raw_dir is None:
-            raw_dir = "/root/.cache/vllm-logs"
+            raw_dir = os.path.join(os.environ.get("HOME", "/root"), ".cache", "vllm-logs")
         if not raw_dir:
             return
         tag = os.environ.get("LOG_DEDUPE_TAG", "engine")
@@ -67,9 +67,14 @@ class RawLog:
             os.makedirs(raw_dir, exist_ok=True)
             self.path = os.path.join(raw_dir, f"raw-{tag}-{os.getpid()}.log")
             self._fh = open(self.path, "a", encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
             self.path = ""
             self._fh = None
+            print(
+                f"[log-dedupe] WARN: cannot open raw log in {raw_dir}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def write(self, line: str) -> None:
         if self._fh is None:

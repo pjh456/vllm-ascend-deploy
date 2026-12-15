@@ -128,49 +128,217 @@ def resolve_remote_sha(repo: str, ref: str, proxy: str) -> str | None:
     return parts[0] if parts else None
 
 
-def make_world_readable(key: str, path: str) -> None:
-    """引擎以非 root 账号运行；模型文件若是 0600（如 quant_model_weights-*.safetensors），
-    加载时会 FileNotFoundError。就地补 other 读/遍历位。"""
+def make_world_readable(key: str, path: str, model_root: str, errors: list[str]) -> None:
+    """引擎以非 root 账号运行；模型文件/目录若是 0600/0700，加载时会 FileNotFoundError。
+    检查 MODEL_ROOT、中间父目录、模型目录自身及整棵树，就地补 other 读/遍历位，
+    并拒绝符号链接逃逸出 MODEL_ROOT。"""
     import stat
 
-    need = False
-    for dirpath, dirnames, filenames in os.walk(path):
-        for name in dirnames + filenames:
-            p = os.path.join(dirpath, name)
-            try:
-                mode = os.stat(p).st_mode
-            except OSError:
-                continue
-            bits = stat.S_IMODE(mode)
-            if not (bits & 0o004) or (stat.S_ISDIR(mode) and not (bits & 0o001)):
-                need = True
-                break
-        if need:
+    root = os.path.abspath(model_root or path)
+    real_root = os.path.realpath(root)
+    real_path = os.path.realpath(path)
+    prefix = real_root.rstrip(os.sep) + os.sep
+    if not (real_path == real_root or real_path.startswith(prefix)):
+        errors.append(
+            f"{key} 实际路径不在 MODEL_ROOT={model_root} 之下（符号链接逃逸）: "
+            f"{path} -> {real_path}"
+        )
+        return
+
+    # MODEL_ROOT 以上的祖先目录只检查 other x（不修改模型根外路径）。
+    cur = os.path.dirname(root)
+    while cur and cur != os.path.dirname(cur):
+        try:
+            st = os.stat(cur)
+        except OSError:
             break
-    if need:
-        subprocess.run(["chmod", "-R", "a+rX", path], check=False)
-        print(f"chmod -R a+rX {path}（引擎非 root 账号要读 {key}）")
+        if stat.S_ISDIR(st.st_mode) and not (stat.S_IMODE(st.st_mode) & 0o001):
+            errors.append(
+                f"{key} 路径祖先 {cur} 缺少 other x (mode {oct(stat.S_IMODE(st.st_mode))})，"
+                "引擎账号无法遍历"
+            )
+        cur = os.path.dirname(cur)
+
+    fixed: list[str] = []
+
+    def fix_path(p: str) -> None:
+        try:
+            lst = os.lstat(p)
+        except OSError as exc:
+            errors.append(f"无法 stat {key} 路径 {p}: {exc}")
+            return
+        if stat.S_ISLNK(lst.st_mode):
+            target = os.path.realpath(p)
+            if not (target == real_root or target.startswith(prefix)):
+                errors.append(
+                    f"{key} 包含指向 MODEL_ROOT 之外的符号链接: {p} -> {target}"
+                )
+                return
+            # 链接目标仍在 MODEL_ROOT 内：继续检查/补目标权限（不递归目录链接）。
+        try:
+            st = os.stat(p)
+        except OSError as exc:
+            errors.append(f"无法 stat {key} 路径 {p}: {exc}")
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        need_read = not (mode & 0o004)
+        need_traverse = stat.S_ISDIR(st.st_mode) and not (mode & 0o001)
+        if not (need_read or need_traverse):
+            return
+        want = mode | 0o444
+        if stat.S_ISDIR(st.st_mode) or (mode & 0o111):
+            want |= 0o111
+        try:
+            os.chmod(p, want)
+            fixed.append(p)
+        except OSError as exc:
+            errors.append(f"chmod {p} 失败: {exc}")
+
+    rel = os.path.relpath(os.path.abspath(path), root)
+    fix_path(root)
+    cur = root
+    if rel != ".":
+        for part in rel.split(os.sep):
+            cur = os.path.join(cur, part)
+            fix_path(cur)
+    if os.path.isdir(path):
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            fix_path(dirpath)
+            for name in dirnames + filenames:
+                fix_path(os.path.join(dirpath, name))
+    if fixed:
+        print(f"补权限 {key}: {len(fixed)} 项（如 {fixed[0]}）")
 
 
 def ensure_vllm_user(real: dict[str, str], errors: list[str]) -> None:
-    """ENGINE_UID 在宿主机没有对应账号时就地创建。
+    """校验 ENGINE_UID/GID 并在宿主机缺 vllm 账号时就地创建。
 
-    make up 在终端里跑，sudo 会直接要密码；建不出来才记错误。
+    make up 在终端里跑，sudo 会直接要密码；建不出来/冲突才记错误。
     """
     uid = (real.get("ENGINE_UID") or "").strip()
+    gid = (real.get("ENGINE_GID") or "").strip()
     if not uid:
         return  # 缺键由 .env 缺键检查报告
-    if subprocess.run(["getent", "passwd", uid], capture_output=True, text=True).stdout.strip():
+    if not uid.isdigit() or int(uid) == 0:
+        errors.append(f"ENGINE_UID 必须是非零数字: {uid!r}")
+        return
+    if not gid.isdigit() or int(gid) == 0:
+        errors.append(f"ENGINE_GID 必须是非零数字（宿主机 HwHiAiUser 组 gid）: {gid!r}")
+    else:
+        grp = subprocess.run(
+            ["getent", "group", gid], capture_output=True, text=True
+        ).stdout.strip()
+        if not grp:
+            errors.append(f"ENGINE_GID={gid} 在宿主机不存在（应为 HwHiAiUser 组 gid）")
+        elif grp.split(":", 1)[0] != "HwHiAiUser":
+            errors.append(
+                f"ENGINE_GID={gid} 对应宿主机组 {grp.split(':', 1)[0]}，必须指向 HwHiAiUser 组"
+            )
+        try:
+            user_groups = set(os.getgroups()) | {os.getegid()}
+            if int(gid) not in user_groups:
+                errors.append(
+                    f"当前部署用户不在 HwHiAiUser(gid={gid}) 组，无法直接清理缓存；"
+                    "执行 sudo usermod -aG HwHiAiUser \"$USER\" 后重新登录"
+                )
+        except OSError:
+            pass
+
+    entry = subprocess.run(
+        ["getent", "passwd", "vllm"], capture_output=True, text=True
+    ).stdout.strip()
+    if entry:
+        fields = entry.split(":")
+        cur_uid = fields[2] if len(fields) > 2 else "?"
+        if cur_uid == uid:
+            return
+        errors.append(f"宿主机账号 vllm 的 uid={cur_uid} 与 ENGINE_UID={uid} 不一致")
+        return
+    occupant = subprocess.run(
+        ["getent", "passwd", uid], capture_output=True, text=True
+    ).stdout.strip()
+    if occupant:
+        errors.append(
+            f"ENGINE_UID={uid} 已被账号 {occupant.split(':', 1)[0]} 占用；"
+            "专用 vllm 账号需要空闲 uid"
+        )
         return
     script = os.path.join(ROOT, "scripts", "setup-vllm-user.sh")
     if subprocess.run(["bash", script, uid]).returncode != 0:
         errors.append(f"ENGINE_UID={uid} 无对应账号且自动创建失败：手动跑 scripts/setup-vllm-user.sh {uid}")
+        return
+    entry = subprocess.run(
+        ["getent", "passwd", "vllm"], capture_output=True, text=True
+    ).stdout.strip()
+    if not entry or entry.split(":")[2] != uid:
+        errors.append(f"自动创建 vllm 账号后校验失败（期望 uid={uid}）")
+
+
+def ensure_engine_readable(conf_dir: str, gid_text: str, errors: list[str]) -> None:
+    """确保引擎账号（主 gid=ENGINE_GID）能读 hosts 配置及 engine/shim/env 脚本。"""
+    import stat
+
+    if not gid_text.isdigit():
+        return
+    gid = int(gid_text)
+    bases = [
+        conf_dir,
+        os.path.join(ROOT, "env"),
+        os.path.join(ROOT, "engine"),
+        os.path.join(ROOT, "shim"),
+    ]
+
+    def check_one(p: str) -> None:
+        try:
+            lst = os.lstat(p)
+            st = os.stat(p)
+        except OSError:
+            return
+        if stat.S_ISLNK(lst.st_mode):
+            return
+        mode = stat.S_IMODE(st.st_mode)
+        is_dir = stat.S_ISDIR(st.st_mode)
+        other_ok = bool(mode & 0o004) and (not is_dir or bool(mode & 0o001))
+        group_ok = (
+            st.st_gid == gid
+            and bool(mode & 0o040)
+            and (not is_dir or bool(mode & 0o010))
+        )
+        if other_ok or group_ok:
+            return
+        try:
+            if st.st_gid != gid:
+                os.chgrp(p, gid)
+            mode2 = stat.S_IMODE(os.stat(p).st_mode)
+            want = mode2 | 0o040
+            if is_dir or (mode2 & 0o111):
+                want |= 0o010
+            os.chmod(p, want)
+        except OSError as exc:
+            errors.append(
+                f"引擎账号(gid={gid}) 无法读取 {p} (mode={oct(mode)}, gid={st.st_gid})，"
+                f"自动补权限失败: {exc}"
+            )
+
+    # 仓库根与 hosts 目录本身需要可进入。
+    for p in (ROOT, os.path.join(ROOT, "hosts")):
+        check_one(p)
+    for base in bases:
+        if not os.path.exists(base):
+            continue
+        check_one(base)
+        if os.path.isdir(base):
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                if dirpath != base:
+                    check_one(dirpath)
+                for name in dirnames + filenames:
+                    check_one(os.path.join(dirpath, name))
 
 
 COMPILE_CACHE_DIRS = ("triton", "vllm", "static-kernel", "torch_extensions")
 
 
-def probe_compile_cache(real: dict[str, str], rt: dict[str, str]) -> None:
+def probe_compile_cache(real: dict[str, str], rt: dict[str, str], errors: list[str]) -> None:
     """镜像或 pin 的分支 HEAD 变化时清掉编译图缓存。
 
     torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，跨
@@ -206,33 +374,95 @@ def probe_compile_cache(real: dict[str, str], rt: dict[str, str]) -> None:
     stamp = "|".join(parts)
 
     stamp_file = os.path.join(cache_root, ".vllm-ascend-compile-sha")
+    engine_gid = (real.get("ENGINE_GID") or "").strip()
+
+    def fix_stamp_perms() -> None:
+        try:
+            os.chmod(stamp_file, 0o664)
+            if engine_gid.isdigit() and os.stat(stamp_file).st_gid != int(engine_gid):
+                os.chgrp(stamp_file, int(engine_gid))
+        except OSError as exc:
+            print(f"WARN: 无法设置编译戳 {stamp_file} 权限: {exc}", file=sys.stderr)
+
     try:
-        old = open(stamp_file, encoding="utf-8").read().strip()
-    except OSError:
+        with open(stamp_file, encoding="utf-8") as fh:
+            old = fh.read().strip()
+    except FileNotFoundError:
+        old = None
+    except OSError as exc:
+        print(f"WARN: 无法读取编译戳 {stamp_file}: {exc}", file=sys.stderr)
         old = None
     if old == stamp:
+        fix_stamp_perms()
         return
 
+    # static-kernel 是 compose 里的 bind mount source：只清内容，不删目录本身，
+    # 否则运行中容器持有的旧 inode 与新容器挂载的目录会分叉。
     for name in COMPILE_CACHE_DIRS:
-        shutil.rmtree(os.path.join(cache_root, name), ignore_errors=True)
-    leftover = [
-        name for name in COMPILE_CACHE_DIRS
-        if os.path.isdir(os.path.join(cache_root, name))
-        and os.listdir(os.path.join(cache_root, name))
-    ]
+        p = os.path.join(cache_root, name)
+        try:
+            if not os.path.lexists(p):
+                continue
+            if name == "static-kernel" and os.path.isdir(p) and not os.path.islink(p):
+                for entry in os.scandir(p):
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.path)
+                    else:
+                        os.unlink(entry.path)
+            elif os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.unlink(p)
+        except OSError as exc:
+            print(f"WARN: 清理 {p} 失败，稍后尝试 root 兜底: {exc}", file=sys.stderr)
+
+    def remaining() -> list[str]:
+        out = []
+        for name in COMPILE_CACHE_DIRS:
+            p = os.path.join(cache_root, name)
+            if not os.path.isdir(p):
+                continue
+            try:
+                if os.listdir(p):
+                    out.append(name)
+            except OSError:
+                out.append(name)
+        return out
+
+    leftover = remaining()
     if leftover:
-        # 旧机制留下的 root 属主文件：宿主机用户删不动，借 root 容器清。
-        subprocess.run(
-            ["docker", "run", "--rm", "-v", f"{cache_root}:/cache", image, "rm", "-rf"]
-            + [f"/cache/{name}" for name in leftover]
+        # 旧机制留下的 root 属主文件：宿主机用户删不动，借 root 容器清内容。
+        cleanup = (
+            "set -e; "
+            "for n in triton vllm torch_extensions; do rm -rf \"/cache/$n\"; done; "
+            "if [ -d /cache/static-kernel ]; then "
+            "find /cache/static-kernel -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; "
+            "fi"
         )
-    with open(stamp_file, "w", encoding="utf-8") as fh:
-        fh.write(stamp + "\n")
+        proc = subprocess.run(
+            [
+                "docker", "run", "--rm", "--entrypoint", "/bin/bash",
+                "-v", f"{cache_root}:/cache", image, "-c", cleanup,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(
+                f"WARN: root 容器清理缓存失败 rc={proc.returncode}: {proc.stderr.strip()[-200:]}",
+                file=sys.stderr,
+            )
+        leftover = remaining()
+    if leftover:
+        errors.append(f"编译缓存清理后仍有残留: {', '.join(leftover)}（检查 {cache_root} 权限/挂载）")
+
     try:
+        with open(stamp_file, "w", encoding="utf-8") as fh:
+            fh.write(stamp + "\n")
         # 组可写：宿主部署用户（HwHiAiUser 组）和容器内 vllm 账号共用这份戳。
-        os.chmod(stamp_file, 0o664)
-    except OSError:
-        pass
+        fix_stamp_perms()
+    except OSError as exc:
+        errors.append(f"写入编译缓存戳 {stamp_file} 失败: {exc}")
     print(f"compile cache: 戳 {old or '无'} -> {stamp}；已清 {', '.join(COMPILE_CACHE_DIRS)}")
 
 
@@ -282,7 +512,10 @@ def main() -> int:
                 errors.append(f"runtime.env 缺少键: {', '.join(missing_rt)}")
 
     ensure_vllm_user(real, errors)
-    probe_compile_cache(real, rt)
+    ensure_engine_readable(conf, (real.get("ENGINE_GID") or "").strip(), errors)
+    if not os.path.isfile("/etc/hccn.conf"):
+        errors.append("宿主机缺少 /etc/hccn.conf（驱动网络配置），Mooncake HIXL 初始化会失败")
+    probe_compile_cache(real, rt, errors)
 
     port_keys = ("S_PORT",) if mode == "single" else PORT_KEYS
     ports = {k: real.get(k, "") for k in port_keys}
@@ -299,7 +532,7 @@ def main() -> int:
         if model_root and not path.startswith(model_root.rstrip(os.sep) + os.sep):
             errors.append(f"{key} 不在 MODEL_ROOT={model_root} 之下，容器内不可见")
         elif os.path.isdir(path):
-            make_world_readable(key, path)
+            make_world_readable(key, path, model_root, errors)
 
     required_json = set(JSON_FILES) if mode == "pd" else set()
 

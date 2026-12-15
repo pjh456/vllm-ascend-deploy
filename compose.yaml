@@ -27,12 +27,12 @@ x-engine: &engine
     - ${MODEL_ROOT}:${MODEL_ROOT}:ro
     - ${CACHE_ROOT}:/root/.cache
     - ${STATIC_KERNEL_CACHE_DIR:-/data/cache/static-kernel}:/workspace/static_kernel_compile_outputs
-    - /usr/local/dcmi:/usr/local/dcmi
-    - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool
-    - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
-    - /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64
-    - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
-    - /etc/ascend_install.info:/etc/ascend_install.info
+    - /usr/local/dcmi:/usr/local/dcmi:ro
+    - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro
+    - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro
+    - /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro
+    - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info:ro
+    - /etc/ascend_install.info:/etc/ascend_install.info:ro
     # 宿主机 /etc/hccn.conf 是 root:root 640；挂到一个旁路路径，由
     # root_init.sh 复制成容器内 0644 的 /etc/hccn.conf（不改宿主机权限）。
     - /etc/hccn.conf:/etc/hccn.conf.host:ro
@@ -170,7 +170,7 @@ services:
     volumes:
       - ${STACK_DIR}:/opt/vllm:ro
       - /etc/localtime:/etc/localtime:ro
-      - /data/cache/pd-capture:/tmp/pd_capture
+      - ${CACHE_ROOT:-/data/cache}/pd-capture:/tmp/pd_capture
     entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh"]
     environment:
       # router 没有 env_file，降权变量走 compose 插值（hosts/<h>/.env）。

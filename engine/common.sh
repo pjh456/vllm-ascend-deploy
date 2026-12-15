@@ -116,7 +116,10 @@ probe_compile_cache() {
   [[ -f "$stamp_file" && "$(cat "$stamp_file")" == "$stamp" ]] && return 0
   echo "[cache] compile stamp changed: $(cat "$stamp_file" 2>/dev/null || echo none) -> ${stamp}; wiping compile caches"
   rm -rf "${cache_home}/triton" "${cache_home}/vllm" "${cache_home}/torch_extensions"
-  rm -rf /workspace/static_kernel_compile_outputs/.
+  # static_kernel_compile_outputs 是 bind mount，只清内容不删目录本身。
+  if [[ -d /workspace/static_kernel_compile_outputs ]]; then
+    find /workspace/static_kernel_compile_outputs -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  fi
   echo "$stamp" > "$stamp_file"
 }
 
@@ -131,7 +134,7 @@ fi
 #   - 同一组规格只装一次，容器重建/重启直接复用；
 #   - 默认 --no-deps，避免在完整 vLLM 环境里重复安装/升级 torch、numpy 等；
 #   - EXTRA_PIP_ARGS 可替换默认 pip 参数；内网源用 PIP_INDEX_URL / PIP_TRUSTED_HOST。
-EXTRA_PIP_ROOT="${EXTRA_PIP_ROOT:-/root/.cache/vllm-ascend/pip}"
+EXTRA_PIP_ROOT="${EXTRA_PIP_ROOT:-${HOME:-/root}/.cache/vllm-ascend/pip}"
 
 install_extra_pip_packages() {
   local prefix="${1:?P/D/S}" specs

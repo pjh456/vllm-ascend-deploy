@@ -32,9 +32,6 @@ for f in kv-p.json kv-d.json p-additional.json d-additional.json \
   cp "hosts/${f}.example" "$DST/${f}"
 done
 
-# 引擎容器降权到 vllm 账号（非属主），/opt/vllm 挂载必须全局可读
-chmod -R a+rX "$DST"
-
 sed -i "s/__HOST__/${HOST}/g" "$DST/.env"
 sed -i "s/^COMPOSE_PROJECT_NAME=.*/COMPOSE_PROJECT_NAME=vllm-${HOST//./-}/" "$DST/.env"
 sed -i "s/^STACK_MODE=.*/STACK_MODE=${MODE}/" "$DST/.env"
@@ -46,7 +43,18 @@ if [[ -n "$hwgi_gid" ]]; then
 else
   echo "WARN: 宿主机没有 HwHiAiUser 组，ENGINE_GID 保持 .env.example 默认值，自行确认" >&2
 fi
-scripts/setup-vllm-user.sh 1500 || echo "WARN: vllm 账号未创建，稍后手动跑 scripts/setup-vllm-user.sh" >&2
+
+# 引擎容器降权到 vllm 账号（非属主），/opt/vllm 挂载必须可读。优先收紧到
+# HwHiAiUser 组可读（.env 等配置不 world-readable）；当前用户不在该组时兜底 a+rX。
+if [[ -n "$hwgi_gid" ]] && chgrp -R HwHiAiUser "$DST" 2>/dev/null; then
+  chmod -R g+rX,o-rwx "$DST"
+else
+  chmod -R a+rX "$DST"
+fi
+
+engine_uid="$(sed -n 's/^ENGINE_UID=\([0-9][0-9]*\).*/\1/p' "$DST/.env" | tail -1)"
+engine_uid="${engine_uid:-1500}"
+scripts/setup-vllm-user.sh "$engine_uid" || echo "WARN: vllm 账号未创建，稍后手动跑 scripts/setup-vllm-user.sh ${engine_uid}" >&2
 
 echo "created ${DST} (mode=${MODE})"
 echo "替换 ${DST}/.env 与同目录文件里的 __占位符__，然后执行: make check HOST=${HOST}"

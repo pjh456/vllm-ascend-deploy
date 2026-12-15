@@ -406,8 +406,9 @@ def _maybe_record_repetition(
             path,
         )
     except Exception:
-        # The deploy mount is read-only for the router; stdout keeps the record
-        # in docker logs so a rare event is still recoverable.
+        # The deploy mounts pd_capture rw (root_init.sh fixes ownership/mode);
+        # stdout still keeps the record in docker logs so a rare event is
+        # recoverable if the filesystem write fails.
         try:
             fallback = locals().get("record", {"request_id": request_id, "spans": spans})
             logger.warning("repetition record req=%s %s", request_id, json.dumps(fallback, ensure_ascii=False))

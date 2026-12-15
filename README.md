@@ -46,26 +46,41 @@ make logs HOST=node1
 ## 缓存属主与编译缓存探针
 
 引擎/router 容器不再以 root 运行最终进程：`engine/root_init.sh` 在容器内做
-root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段做四件事：
+root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段做以下事情：
 
-1. **给 `ENGINE_UID` 补 `/etc/passwd`/`/etc/group` 条目**（容器内，镜像里只有
-   root 等账号）。HCCP 的 `NetCommGetSelfHome()` 用 `getpwuid(getuid())` 取运行
-   用户，查不到直接返回 `-EINVAL`，HCCL 随后报 `ra init failed,return[19]
-   devicePhyId_[0], nicPosition[0]` / `hcclGetRootInfo ... error code is 19`
-   （与 vllm-ascend#9490 一致；`USER`/`HOME` 环境变量不顶用，必须能解析 UID）。
-2. chown 镜像自带的 `/vllm-workspace`、`/root`、`/workspace` 给
-   `ENGINE_UID:ENGINE_GID`，否则降权后 `git checkout` 和缓存写入失败。
+1. **校验 `ENGINE_UID`/`ENGINE_GID` 为非零数字，并给 `ENGINE_UID` 补
+   `/etc/passwd`/`/etc/group` 条目**（容器内，镜像里只有 root 等账号）。若镜像
+   里该 uid 已被别的账号占用则直接失败。HCCP 的 `NetCommGetSelfHome()` 用
+   `getpwuid(getuid())` 取运行用户，查不到直接返回 `-EINVAL`，HCCL 随后报
+   `ra init failed,return[19] devicePhyId_[0], nicPosition[0]` /
+   `hcclGetRootInfo ... error code is 19`（与 vllm-ascend#9490 一致；
+   `USER`/`HOME` 环境变量不顶用，必须能解析 UID）。
+2. 把镜像自带的 `/vllm-workspace`、`/root`、`/workspace` 的**目录**属主改成
+   `ENGINE_UID:ENGINE_GID`（`find -xdev -type d`，只改目录，避免 overlayfs 对
+   2G+ 镜像文件 copy-up 导致启动数分钟），并给顶层目录 `u+rwx`；降权后 git
+   checkout / Python 原子替换 / 缓存写入可正常工作。
 3. `chmod -R a+rX /usr/local/Ascend/cann-*/opp/vendors`：QLI 等 vendor op 库在
    `LD_LIBRARY_PATH` 里，镜像里目录是 750 root，非 root 读不到会 EACCES。
-4. 建 `/ascend/log` 并 chown：CANN 默认日志目录，非 root 无法在 `/` 下新建。
+4. 建 `/ascend/log`、`/home/vllm/ascend/log`（CANN 日志 `~/ascend/log` 的父
+   目录，否则 `[LOG_WARNING] can not create directory`）、
+   `/var/log/memfabric_hybrid`（MemCache ptracer，否则 errno 13）并 chown。
 5. 容器内 `/etc/hccn.conf`：宿主机 `/etc/hccn.conf` 是 `root:root 640`，
    Mooncake AdxlEngine/HIXL `GetDeviceIp` 要读，非 root 打不开会报
    `Failed to open file:/etc/hccn.conf` → `AdxlEngine ... status: 503900`。
    compose 把它只读挂到 `/etc/hccn.conf.host`，root 阶段复制成容器内 0644 的
    `/etc/hccn.conf`（不改宿主机文件属主/权限）。
+6. 宿主机 bind 的缓存目录 `/root/.cache`、`/workspace/static_kernel_compile_outputs`：
+   只处理引擎实际使用的子目录（triton/vllm/torch_extensions/static-kernel/
+   vllm-logs/vllm-ascend/vllm-profiles/pd-capture/tiktoken，不动 modelscope/
+   huggingface/bak-* 等），子目录顶层尚未归 vllm 时递归 `chown`（兼容以前
+   root 跑的旧缓存），并且始终 `chmod -R g+rwX`；router 的 `/tmp/pd_capture`
+   （宿主 `${CACHE_ROOT}/pd-capture`）同样修正属主和组可写。
 
 宿主机配置 `hosts/<h>/.env`：`ENGINE_UID=1500`（专用 vllm 账号）+
-`ENGINE_GID=<宿主机 HwHiAiUser 组 id>`。
+`ENGINE_GID=<宿主机 HwHiAiUser 组 id>`。`check.py` 会校验 `ENGINE_GID` 确实
+是宿主机 `HwHiAiUser` 组、`vllm` 账号 uid 匹配、当前部署用户在
+`HwHiAiUser` 组里；`setup-vllm-user.sh` 在名字/uid 冲突时返回非零（不再静默
+成功），并支持上次只建了组的中断后重试。
 
 GID 用 HwHiAiUser 的原因：`/dev/davinci*` 是 HwHiAiUser 660，降权进程靠它开
 NPU 设备；同时 `${CACHE_ROOT}` 下的编译产物（triton/vllm/torch_extensions/
@@ -73,24 +88,30 @@ static-kernel）属主为 vllm:HwHiAiUser 且组可写（umask 002），部署�
 HwHiAiUser 组里，`rm -rf` 直接生效，不需要 sudo，也不需要借 root 容器兜底。
 
 缓存复用：缓存键不含运行 uid，缓存目录都是宿主机 bind mount（`/root/.cache`、
-`/workspace/static_kernel_compile_outputs`），容器重建后仍在。root 阶段
-`chown -R /root /workspace` 会跨过 bind mount 把以前 root 属主的缓存一起改成
-vllm 所有，并 `chmod -R g+rwX` 两个缓存目录，因此从 root 切到 vllm 后旧缓存
-仍可读写复用（只有编译戳变化才清）。`.vllm-ascend-compile-sha` 也保持
-`664 vllm:HwHiAiUser`，宿主 `check.py` 和容器内探针都能写。
-不需要额外 capabilities（`cap_add: IPC_LOCK` 保持原样）。
+`/workspace/static_kernel_compile_outputs`），容器重建后仍在。root 阶段对
+已知缓存子目录做属主迁移（子目录顶层不是 vllm 时才递归 chown）和
+`chmod -R g+rwX`，因此从 root 切到 vllm 后旧缓存仍可读写复用（只有编译戳变化才清）。
+`.vllm-ascend-compile-sha` 保持 `664`、组为 `HwHiAiUser`，宿主 `check.py` 和
+容器内探针都能写。
+
+权限说明：`engine/root_init.sh` 的 root 阶段结束后，`setpriv` 会把进程的
+permitted/effective/ambient capabilities 全部清空（容器 `/proc/1/status`
+`CapEff=0`），因此 compose 里的 `cap_add: IPC_LOCK` 不会传给最终 vllm/router
+进程；实际生效的是 memlock ulimit（`-1`）以及主 gid=`HwHiAiUser` 的设备/缓存
+组权限。MemCache 想要的 nice -5（需 `CAP_SYS_NICE`）等告警属于预期可忽略项。
 
 账号创建是自动的：`make init` 生成配置时探测 HwHiAiUser gid 写入 `ENGINE_GID`
 并调 `scripts/setup-vllm-user.sh` 建账号；`check.py`（每次 `make up` 必经）
 发现 `ENGINE_UID` 在宿主机没有账号时会就地再建一次（sudo 在终端要密码）。
 手动补建：`scripts/setup-vllm-user.sh [uid]`。
 
-注意部署仓库本身要对 vllm 账号可读（`/opt/vllm` 是仓库的只读挂载）：
-`chmod -R a+rX ~/vllm-ascend-deploy`。`make init` 生成的 hosts/<host>/ 已自带；
-存量目录（rsync 时代建的）权限可能是 750，降权后 `cat kv-p.json` 会
-Permission denied。模型目录同理：下载的 `quant_model_weights-*.safetensors`
-可能是 0600，降权后加载报 FileNotFoundError；`check.py` 会在 `MODEL`/`DRAFT`
-下发现 other 不可读条目时自动 `chmod -R a+rX`。
+注意部署仓库本身要对 vllm 账号可读（`/opt/vllm` 是仓库的只读挂载）。
+`make init` 生成的 hosts/<host>/ 会 `chgrp HwHiAiUser` + `g+rX,o-rwx`（部署
+用户不在该组时兜底 `a+rX`）；存量配置若仍是 0600，`check.py` 会自动把
+hosts/<host>/、`env/`、`engine/`、`shim/` 补成 `HwHiAiUser` 组可读，补不了则
+报错。模型目录同理：下载的 `quant_model_weights-*.safetensors` 可能是 0600，
+`check.py` 会检查 `MODEL_ROOT`、中间父目录、模型目录自身及整棵树（拒绝符号
+链接逃逸出 `MODEL_ROOT`），发现缺读/遍历位时补 `a+rX`，chmod 失败会报错。
 
 torch_aot/inductor/npugraph/triton 产物的键不含 vllm-ascend commit，分支一动
 就跨 commit 复用，npugraph_ex 会炸 `too many values to unpack`。戳机制兜底：
@@ -120,12 +141,10 @@ Python `FutureWarning`（torch_npu 导入时插入 once/FutureWarning 过滤器�
 `PYTHONWARNINGS=ignore::FutureWarning`）和部署侧 `VLLM_*` 配置变量触发的
 `Unknown vLLM environment variable detected` 警告。
 
-root 阶段还会建 `/home/vllm`（CANN 日志 `~/ascend/log` 的父目录，否则会报
-`[LOG_WARNING] can not create directory ... /home/vllm/ascend/log`）和
-`/var/log/memfabric_hybrid`（MemCache ptracer，否则 errno 13）。
-
-FutureWarning 刷屏（triton/cann 弃用提示）在 `env/common.env` 用
-`PYTHONWARNINGS=ignore::FutureWarning` 压掉。
+FutureWarning（triton/torch_npu 弃用提示）的 `PYTHONWARNINGS=ignore::FutureWarning`
+仍保留在 `env/common.env`，但 torch_npu 导入时会在过滤器头部插入
+`once/FutureWarning` 把环境变量的过滤盖掉，所以实际由 `log_dedupe.py` 在
+stdout 过滤 `FutureWarning` 行及其源码行（raw 日志保留全量）。
 
 ## 文档
 
