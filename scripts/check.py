@@ -239,12 +239,14 @@ def ensure_vllm_user(real: dict[str, str], errors: list[str]) -> None:
                 f"ENGINE_GID={gid} 对应宿主机组 {grp.split(':', 1)[0]}，必须指向 HwHiAiUser 组"
             )
         try:
-            user_groups = set(os.getgroups()) | {os.getegid()}
-            if int(gid) not in user_groups:
-                errors.append(
-                    f"当前部署用户不在 HwHiAiUser(gid={gid}) 组，无法直接清理缓存；"
-                    "执行 sudo usermod -aG HwHiAiUser \"$USER\" 后重新登录"
-                )
+            # root 启动的 systemd 服务天然可以清理缓存；只约束普通部署用户。
+            if os.geteuid() != 0:
+                user_groups = set(os.getgroups()) | {os.getegid()}
+                if int(gid) not in user_groups:
+                    errors.append(
+                        f"当前部署用户不在 HwHiAiUser(gid={gid}) 组，无法直接清理缓存；"
+                        "执行 sudo usermod -aG HwHiAiUser \"$USER\" 后重新登录"
+                    )
         except OSError:
             pass
 
