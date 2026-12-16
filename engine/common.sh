@@ -195,8 +195,14 @@ install_extra_pip_packages() {
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
   # 分配器只预加载一个：优先 TCMalloc（vllm-ascend 推荐），否则回退到
   # 镜像里已有的 jemalloc。两个一起塞进 LD_PRELOAD 会因跨分配器 free 崩溃。
-  _tcmalloc="/usr/lib/aarch64-linux-gnu/libtcmalloc.so.4"
-  if [[ -f "$_tcmalloc" ]]; then
+  _tcmalloc=""
+  for _so in /usr/lib/aarch64-linux-gnu/libtcmalloc.so.4 /usr/lib64/libtcmalloc.so.4; do
+    if [[ -f "$_so" ]]; then
+      _tcmalloc="$_so"
+      break
+    fi
+  done
+  if [[ -n "$_tcmalloc" ]]; then
     export LD_PRELOAD="${_tcmalloc}${LD_PRELOAD:+:$LD_PRELOAD}"
   else
     # jemalloc：按镜像实际情况挑第一个存在的，避免写死路径后静默失效
