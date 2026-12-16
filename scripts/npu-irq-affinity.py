@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections import defaultdict
 
 
@@ -22,6 +23,21 @@ def run(cmd: list[str]) -> tuple[str, int]:
     env["LANG"] = "C"
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     return proc.stdout, proc.returncode
+
+
+def run_retry(cmd: list[str], attempts: int = 60, delay: float = 2.0) -> str:
+    last = ""
+    for attempt in range(1, attempts + 1):
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+        last = f"rc={proc.returncode} stderr={proc.stderr.strip()}"
+        if attempt < attempts:
+            time.sleep(delay)
+    raise RuntimeError(f"{' '.join(cmd)} failed after {attempts} attempts: {last}")
 
 
 def cpu_node_map() -> tuple[dict[int, int], dict[int, list[int]]]:
@@ -43,9 +59,7 @@ def cpu_node_map() -> tuple[dict[int, int], dict[int, list[int]]]:
 
 
 def topo_affinity() -> dict[int, list[int]]:
-    out, rc = run(["npu-smi", "info", "-t", "topo"])
-    if rc != 0:
-        raise RuntimeError("npu-smi info -t topo failed")
+    out = run_retry(["npu-smi", "info", "-t", "topo"])
     affinity: dict[int, list[int]] = {}
     for line in out.splitlines():
         if not line.startswith("NPU"):
@@ -112,9 +126,7 @@ def sq_irqs() -> set[str]:
 
 
 def npu_pci_address(npu: int) -> str:
-    out, rc = run(["npu-smi", "info", "-t", "board", "-i", str(npu)])
-    if rc != 0:
-        raise RuntimeError(f"npu-smi info -t board -i {npu} failed")
+    out = run_retry(["npu-smi", "info", "-t", "board", "-i", str(npu)], attempts=10, delay=1.0)
     for line in out.splitlines():
         if "PCIe Bus Info" in line:
             return line.split()[-1].lower()

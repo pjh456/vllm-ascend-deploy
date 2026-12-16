@@ -7,6 +7,7 @@ Wants=systemd-udev-settle.service
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/sbin/npu-irq-affinity.py
 RemainAfterExit=yes
+TimeoutStartSec=180
 
 [Install]
 WantedBy=multi-user.target
