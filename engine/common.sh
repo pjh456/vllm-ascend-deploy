@@ -17,14 +17,6 @@ set -euo pipefail
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${HOME:-/root}/.cache/triton}"
 export TIKTOKEN_CACHE_DIR="${TIKTOKEN_CACHE_DIR:-${HOME:-/root}/.cache/tiktoken}"
 
-# 镜像内置 libtcmalloc 时自动预加载，降低多 rank/大内存分配器锁竞争。
-# 不支持该库的旧镜像/主机上文件不存在，保持原有分配器行为。
-_tcmalloc="/usr/lib/aarch64-linux-gnu/libtcmalloc.so.4"
-if [[ -f "$_tcmalloc" && ":${LD_PRELOAD:-}:" != *":${_tcmalloc}:"* ]]; then
-  export LD_PRELOAD="${_tcmalloc}${LD_PRELOAD:+:${LD_PRELOAD}}"
-fi
-unset _tcmalloc
-
 # 由 BIND_IP / NIC 派生，避免在多处维护同一事实
 export HCCL_IF_IP="$BIND_IP"
 export GLOO_SOCKET_IFNAME="$NIC"
@@ -201,15 +193,23 @@ install_extra_pip_packages() {
 
 # DRY_RUN 只拼参数，跳过所有重量级初始化
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
-  # jemalloc：按镜像实际情况挑第一个存在的，避免写死路径后静默失效
-  for _so in \
-    /usr/lib64/libjemalloc.so.2 \
-    "$(python3 -c 'import ray,os;print(os.path.join(os.path.dirname(ray.__file__),"core","libjemalloc.so"))' 2>/dev/null || true)"; do
-    if [[ -n "$_so" && -f "$_so" ]]; then
-      export LD_PRELOAD="${_so}${LD_PRELOAD:+:$LD_PRELOAD}"
-      break
-    fi
-  done
+  # 分配器只预加载一个：优先 TCMalloc（vllm-ascend 推荐），否则回退到
+  # 镜像里已有的 jemalloc。两个一起塞进 LD_PRELOAD 会因跨分配器 free 崩溃。
+  _tcmalloc="/usr/lib/aarch64-linux-gnu/libtcmalloc.so.4"
+  if [[ -f "$_tcmalloc" ]]; then
+    export LD_PRELOAD="${_tcmalloc}${LD_PRELOAD:+:$LD_PRELOAD}"
+  else
+    # jemalloc：按镜像实际情况挑第一个存在的，避免写死路径后静默失效
+    for _so in \
+      /usr/lib64/libjemalloc.so.2 \
+      "$(python3 -c 'import ray,os;print(os.path.join(os.path.dirname(ray.__file__),"core","libjemalloc.so"))' 2>/dev/null || true)"; do
+      if [[ -n "$_so" && -f "$_so" ]]; then
+        export LD_PRELOAD="${_so}${LD_PRELOAD:+:$LD_PRELOAD}"
+        break
+      fi
+    done
+  fi
+  unset _tcmalloc
 
   # 动态库路径：从已安装的包里取，不写死 python 小版本
   _lib_paths="$(python3 - <<'PY'
