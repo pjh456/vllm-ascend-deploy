@@ -17,6 +17,14 @@ set -euo pipefail
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${HOME:-/root}/.cache/triton}"
 export TIKTOKEN_CACHE_DIR="${TIKTOKEN_CACHE_DIR:-${HOME:-/root}/.cache/tiktoken}"
 
+# 镜像内置 libtcmalloc 时自动预加载，降低多 rank/大内存分配器锁竞争。
+# 不支持该库的旧镜像/主机上文件不存在，保持原有分配器行为。
+_tcmalloc="/usr/lib/aarch64-linux-gnu/libtcmalloc.so.4"
+if [[ -f "$_tcmalloc" && ":${LD_PRELOAD:-}:" != *":${_tcmalloc}:"* ]]; then
+  export LD_PRELOAD="${_tcmalloc}${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+unset _tcmalloc
+
 # 由 BIND_IP / NIC 派生，避免在多处维护同一事实
 export HCCL_IF_IP="$BIND_IP"
 export GLOO_SOCKET_IFNAME="$NIC"
