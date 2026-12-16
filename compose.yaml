@@ -38,6 +38,11 @@ x-engine: &engine
     # 宿主机 /etc/hccn.conf 是 root:root 640；挂到一个旁路路径，由
     # root_init.sh 复制成容器内 0644 的 /etc/hccn.conf（不改宿主机权限）。
     - /etc/hccn.conf:/etc/hccn.conf.host:ro
+    # MemFabric host_shm 大页目录（2M hugetlbfs）：预留给引擎（P/D/single）创建
+    # /dev/hugepages/memfabric_hybrid_*；未预留大页（如 1.8 过渡期）时
+    # HugePages_Free=0，MemFabric 自动回退 /dev/shm。不是 Docker volume，
+    # 停机残留由 Makefile 调 scripts/cleanup-hugepages.sh 用 root 容器清理。
+    - /dev/hugepages:/dev/hugepages:rw
     - mmc-shm:/dev/shm
 
 services:

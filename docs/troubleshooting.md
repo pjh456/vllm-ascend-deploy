@@ -17,3 +17,5 @@
 | 启动正常，首条长请求报 `aclnnQsaUnionInputs ... not in libopapi.so` | A2 镜像缺少 Union GBSA 算子：在 additional-config 中设置 `"enable_qsa_union_prefill": false`，并使用包含对应修复的 vllm-ascend 分支 |
 | 引擎日志反复出现 `Trying to connect to 127.0.0.1:6000 ... errno:111` / `[RECOVER] attempt N/5` | KV 池的 MemCache config store 未运行：通常是 `down` 后仅用 `up-service --no-deps` 重建引擎，`kv-meta` 未恢复。使用 `make up HOST=...` 拉起完整栈 |
 | 首次请求 TTFT 为 1–2 分钟，之后恢复正常 | 引擎的 JIT 与建图尚未预热，先执行 `make perf HOST=... ARGS=warmup` |
+| 引擎日志报 `Failed to access hugepage dir /dev/hugepages` / 回退 `/dev/shm`，或 `/proc/meminfo` 中 `HugePages_Total=0` / `HugePages_Free is 0` | 宿主机未预留/未挂载 2M hugetlbfs：检查 `/proc/cmdline` 的 `default_hugepagesz=2M hugepagesz=2M hugepages=<N>`、`findmnt /dev/hugepages`、`HugePages_Total/Free` 与 NUMA 节点；1.2 需 `hosts/1.2/.env` 设 `HUGEPAGES_REQUIRED=true` 并重启；1.8 过渡期保持 false/缺省会回退 `/dev/shm` |
+| `make check` 报 `/dev/hugepages/memfabric_hybrid_*` 残留，或 down 后 `HugePages_Free` 未恢复 | `/dev/hugepages` 不是 Docker volume：先确认无运行中容器挂载 `/dev/hugepages`，执行 `make clean-hugepages HOST=...`（或完整 `make down`/`make up`，up 前会自动清理）；若仍不释放检查是否有其他进程占用或需重启节点 |

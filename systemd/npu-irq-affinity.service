@@ -1,0 +1,12 @@
+[Unit]
+Description=Bind Ascend NPU SQ/CQ IRQ affinity to reserved CPUs
+After=local-fs.target systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/npu-irq-affinity.py
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

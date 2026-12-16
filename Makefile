@@ -17,7 +17,7 @@ COMPOSE := STACK_DIR=$(STACK_DIR) docker compose -p $(PROJECT) --profile $(MODE)
              --env-file hosts/$(HOST)/.env \
              -f compose.yaml -f hosts/$(HOST)/host.yaml
 
-.PHONY: guard init check up down logs ps install-unit args up-service restart-service router perf
+.PHONY: guard init check up down clean-hugepages logs ps install-unit args up-service restart-service router perf
 
 guard:
 	@test -n "$(HOST)" || { echo "缺少 HOST，例如: make up HOST=1.2"; exit 1; }
@@ -29,13 +29,24 @@ check: guard
 	@scripts/check.py $(HOST)
 	@$(COMPOSE) config -q
 
-up: check
+# up 前先清理上次异常停机可能留下的 /dev/hugepages/memfabric_hybrid_* 残留
+# （若仍有容器挂载 /dev/hugepages 则脚本自动跳过），再执行完整 check 和启动。
+up: guard
+	@scripts/cleanup-hugepages.sh "$(HOST)"
+	@scripts/check.py "$(HOST)"
+	@$(COMPOSE) config -q
 	@$(COMPOSE) up -d --wait --wait-timeout $(UP_TIMEOUT)
 
-# -v 会删掉 mmc-shm 这个 tmpfs 卷：MemCache host_shm 的文件在进程退出后不会自己
-# 清理，残留几次就把卷撑满。full down/up 是唯一能安全清空的时机。
+# -v 会删掉 mmc-shm 这个 tmpfs 卷；/dev/hugepages 不是 Docker volume，
+# down 后由 cleanup-hugepages.sh 用 root 容器清理 memfabric_hybrid_* 残留，
+# 文件删除后 HugePages_Free 才会恢复。单服务重启不调用该清理，避免误删
+# 另一个仍在运行实例的大页文件。
 down: guard
 	@$(COMPOSE) down --volumes
+	@scripts/cleanup-hugepages.sh "$(HOST)"
+
+clean-hugepages: guard
+	@scripts/cleanup-hugepages.sh "$(HOST)"
 
 logs: guard
 	@$(COMPOSE) logs -f --tail=100

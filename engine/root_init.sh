@@ -18,6 +18,9 @@
 #      和 /var/log/memfabric_hybrid（MemCache ptracer，否则 errno 13）。
 #   7. 宿主机 bind 的缓存/抓包目录：首次从 root 切换时改属主 + 补 group rwX，
 #      之后只补 group rwX；这样旧 root 缓存可直接复用，部署用户也能清理。
+#   8. 宿主机 bind 的 /dev/hugepages（2M hugetlbfs）权限兜底：宿主机可用
+#      systemd mount drop-in 持久设置 uid/gid/mode，这里在降权前幂等 chown/chmod，
+#      确保容器内 vllm 用户能创建/读写 memfabric_hybrid_* 大页文件。
 # 之后 umask 002 + setpriv 降权运行真正的入口。
 #
 # ENGINE_UID  = 宿主机专用 vllm 服务账号（scripts/setup-vllm-user.sh 创建，默认 1500）
@@ -137,6 +140,12 @@ if [[ "$(id -u)" == "0" ]]; then
   # MemCache/Memfabric ptracer 日志目录：非 root 无法在 /var/log 下新建。
   mkdir -p /var/log/memfabric_hybrid
   chown -R "${ENGINE_UID}:${ENGINE_GID}" /var/log/memfabric_hybrid
+  # MemCache host_shm 大页目录：宿主机可预配 uid/gid/mode；这里幂等兜底，
+  # 失败不阻断启动（宿主机权限正确即可），真正不可写时由 MemFabric 报错。
+  if [[ -d /dev/hugepages ]] && is_mountpoint /dev/hugepages; then
+    chown "${ENGINE_UID}:${ENGINE_GID}" /dev/hugepages 2>/dev/null || true
+    chmod 0770 /dev/hugepages 2>/dev/null || true
+  fi
   # 宿主机 /etc/hccn.conf 是 bind mount 的同一 inode，直接 chmod 会改掉宿主机
   # 文件权限。compose 把它只读挂到 /etc/hccn.conf.host，这里复制成容器内 0644
   # 的 /etc/hccn.conf，宿主机文件保持原样。

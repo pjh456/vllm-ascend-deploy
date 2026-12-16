@@ -77,6 +77,11 @@ root 阶段，然后 `setpriv` 降权到专用 `vllm` 服务账号。root 阶段
    huggingface/bak-* 等），子目录顶层尚未归 vllm 时递归 `chown`（兼容以前
    root 跑的旧缓存），并且始终 `chmod -R g+rwX`；router 的 `/tmp/pd_capture`
    （宿主 `${CACHE_ROOT}/pd-capture`）同样修正属主和组可写。
+7. 宿主机 bind 的 `/dev/hugepages`（MemCache host_shm 2M 大页目录）：降权前
+   幂等 `chown ENGINE_UID:ENGINE_GID` + `chmod 0770` 兜底，确保 vllm 用户可
+   创建/读写 `/dev/hugepages/memfabric_hybrid_*`；宿主持久权限与
+   `HUGEPAGES_REQUIRED` 校验、残留清理见 [运行与维护](docs/operations.md)
+   「MemCache host_shm 大页」。
 
 宿主机配置 `hosts/<h>/.env`：`ENGINE_UID=1500`（专用 vllm 账号）+
 `ENGINE_GID=<宿主机 HwHiAiUser 组 id>`。`check.py` 会校验 `ENGINE_GID` 确实

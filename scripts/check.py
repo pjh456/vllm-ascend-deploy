@@ -2,7 +2,9 @@
 """主机配置自检：在起容器之前把能查的错全部查掉。"""
 from __future__ import annotations
 
+import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -19,7 +21,9 @@ PD_ONLY_KEYS = {
     "ROUTER_PREFILL_POLICY", "ROUTER_DECODE_POLICY",
 }
 # 兼容老配置：这些键允许缺省
-OPTIONAL_KEYS = {"STACK_MODE", "SPEC_ENFORCE_EAGER", "ROUTER_IMPL"}
+OPTIONAL_KEYS = {
+    "STACK_MODE", "SPEC_ENFORCE_EAGER", "ROUTER_IMPL", "HUGEPAGES_REQUIRED",
+}
 
 
 def applicable(key: str, mode: str) -> bool:
@@ -336,6 +340,215 @@ def ensure_engine_readable(conf_dir: str, gid_text: str, errors: list[str]) -> N
 
 
 COMPILE_CACHE_DIRS = ("triton", "vllm", "static-kernel", "torch_extensions")
+HUGEPAGE_HEADROOM_BYTES = 8 * 1024**3
+
+
+def docker_running_names() -> list[str] | None:
+    try:
+        proc = subprocess.run(
+            ["docker", "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [name.strip() for name in proc.stdout.splitlines() if name.strip()]
+
+
+def check_hugepages(real: dict[str, str], mode: str, conf: str, errors: list[str]) -> None:
+    """校验 MemCache host_shm 的 /dev/hugepages 2M 大页配置与残留。
+
+    HUGEPAGES_REQUIRED=true 时硬校验；缺省/false 时只打印 WARN，兼容尚未
+    迁移大页的主机（如 1.8 过渡期，MemFabric 在 HugePages_Free=0 时回退
+    /dev/shm）。
+    """
+    raw_flag = (real.get("HUGEPAGES_REQUIRED") or "false").strip().lower()
+    if raw_flag in ("1", "true", "yes", "on"):
+        required = True
+    elif raw_flag in ("0", "false", "no", "off", ""):
+        required = False
+    else:
+        errors.append(f"HUGEPAGES_REQUIRED 只能是 true/false: {raw_flag!r}")
+        required = False
+
+    mmc_path = os.path.join(conf, "mmc-local.conf")
+    world_size: int | None = None
+    dram_size: int | None = None
+    if os.path.isfile(mmc_path):
+        for raw in open(mmc_path, encoding="utf-8"):
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = (part.strip() for part in line.split("=", 1))
+            if key.endswith("local_service.world_size") and value.isdigit():
+                world_size = int(value)
+            elif key.endswith("local_service.dram.size"):
+                dram_size = parse_size(value)
+
+    meminfo: dict[str, int] = {}
+    try:
+        for raw in open("/proc/meminfo", encoding="utf-8"):
+            key, _, rest = raw.partition(":")
+            fields = rest.split()
+            if fields:
+                meminfo[key] = int(fields[0])
+    except (OSError, ValueError) as exc:
+        errors.append(f"无法读取 /proc/meminfo: {exc}")
+        return
+
+    total = meminfo.get("HugePages_Total", 0)
+    free = meminfo.get("HugePages_Free", 0)
+    page_kb = meminfo.get("Hugepagesize", 0)
+    hugetlb_gib = meminfo.get("Hugetlb", 0) / (1024**2)
+    avail_gib = meminfo.get("MemAvailable", 0) / (1024**2)
+
+    need_pages: int | None = None
+    pool_gib = 0.0
+    if world_size and dram_size:
+        pool_bytes = world_size * dram_size
+        pool_gib = pool_bytes / (1024**3)
+        if page_kb > 0:
+            need_pages = math.ceil((pool_bytes + HUGEPAGE_HEADROOM_BYTES) / (page_kb * 1024))
+    need_gib = (need_pages * page_kb / (1024**2)) if need_pages else 0.0
+
+    mounted = False
+    mount_type = ""
+    mount_opts = ""
+    try:
+        for line in open("/proc/self/mounts", encoding="utf-8"):
+            parts = line.split()
+            if len(parts) >= 4 and parts[1] == "/dev/hugepages":
+                mounted = True
+                mount_type = parts[2]
+                mount_opts = parts[3]
+                break
+    except OSError:
+        pass
+
+    compose_has_mount = False
+    try:
+        compose_has_mount = "/dev/hugepages:/dev/hugepages:rw" in open(
+            os.path.join(ROOT, "compose.yaml"), encoding="utf-8"
+        ).read()
+    except OSError:
+        pass
+
+    residual = sorted(glob.glob("/dev/hugepages/memfabric_hybrid_*"))
+    running = docker_running_names()
+    project = (real.get("COMPOSE_PROJECT_NAME") or "").strip()
+    project_running = bool(
+        running and project and any(name.startswith(project + "-") for name in running)
+    )
+
+    node_info: list[tuple[str, int, int]] = []
+    for path in sorted(glob.glob("/sys/devices/system/node/node*/hugepages/hugepages-2048kB")):
+        match = re.search(r"node(\d+)", path)
+        if not match:
+            continue
+        try:
+            nr = int(open(os.path.join(path, "nr_hugepages"), encoding="utf-8").read().strip())
+            fr = int(open(os.path.join(path, "free_hugepages"), encoding="utf-8").read().strip())
+        except (OSError, ValueError):
+            continue
+        node_info.append((match.group(1), nr, fr))
+
+    summary = (
+        f"hugepages: required={str(required).lower()} "
+        f"mount={mount_type or 'none'} opts={mount_opts or '-'} pagesize={page_kb}kB "
+        f"total={total} free={free} hugetlb={hugetlb_gib:.1f}GiB "
+        f"expected_pool={pool_gib:.1f}GiB need>={need_pages or '?'}pages({need_gib:.1f}GiB) "
+        f"avail={avail_gib:.1f}GiB residual={len(residual)}"
+    )
+
+    if not required:
+        if total == 0:
+            print(
+                "WARN: hugepages 未启用（HUGEPAGES_REQUIRED=false 且 HugePages_Total=0）；"
+                "MemCache host_shm 将回退 /dev/shm，迁移完成后设 HUGEPAGES_REQUIRED=true",
+                file=sys.stderr,
+            )
+        elif need_pages and total < need_pages:
+            print(
+                f"WARN: HugePages_Total={total} 小于建议 {need_pages} 页（{need_gib:.1f}GiB）；"
+                "当前未强制校验",
+                file=sys.stderr,
+            )
+        if not compose_has_mount:
+            print("WARN: compose.yaml 未挂载 /dev/hugepages:/dev/hugepages:rw", file=sys.stderr)
+        if residual:
+            print(
+                f"WARN: /dev/hugepages 存在残留文件（当前未强制校验）: {', '.join(residual)}",
+                file=sys.stderr,
+            )
+        print(summary)
+        if node_info:
+            print("hugepages NUMA: " + " ".join(f"node{n}:{nr}/{fr}" for n, nr, fr in node_info))
+        return
+
+    if not (mounted and mount_type == "hugetlbfs"):
+        errors.append("/dev/hugepages 未挂载为 hugetlbfs（需要 2M 大页；检查宿主 GRUB/挂载）")
+    elif "pagesize=2M" not in mount_opts and page_kb != 2048:
+        errors.append(
+            f"/dev/hugepages 挂载参数未见 pagesize=2M（mount opts={mount_opts}，Hugepagesize={page_kb}kB）"
+        )
+    if page_kb != 2048:
+        errors.append(f"Hugepagesize 期望 2048 kB（2M），当前 {page_kb} kB")
+    if need_pages is None:
+        errors.append("无法从 mmc-local.conf 计算大页需求（缺少 world_size 或 dram.size）")
+    elif total < need_pages:
+        errors.append(
+            f"HugePages_Total={total} 不足：需要 ≥{need_pages} 页（{need_gib:.1f}GiB = "
+            f"world_size×dram.size {pool_gib:.1f}GiB + 8GiB 余量），当前仅 "
+            f"{total * page_kb / (1024**2):.1f}GiB；检查宿主 GRUB 参数并重启"
+        )
+    if not compose_has_mount:
+        errors.append("compose.yaml 未给引擎挂载 /dev/hugepages:/dev/hugepages:rw")
+    if residual and not project_running:
+        errors.append(
+            f"/dev/hugepages 残留文件: {', '.join(residual)}；"
+            "执行 scripts/cleanup-hugepages.sh " + os.path.basename(conf) + " 或完整 make down/up 清理"
+        )
+    if node_info:
+        nr_sum = sum(item[1] for item in node_info)
+        if abs(nr_sum - total) > 0:
+            print(
+                f"WARN: NUMA nr_hugepages 合计 {nr_sum} 与 HugePages_Total={total} 不一致",
+                file=sys.stderr,
+            )
+        active = [item for item in node_info if item[1] > 0]
+        if len(active) < len(node_info):
+            zero_nodes = ",".join(item[0] for item in node_info if item[1] == 0)
+            print(
+                f"WARN: 以下 NUMA 节点未分到大页: node{zero_nodes.replace(',', ',node')}",
+                file=sys.stderr,
+            )
+        if active:
+            lo = min(item[1] for item in active)
+            hi = max(item[1] for item in active)
+            if lo > 0 and hi > 4 * lo:
+                print(
+                    f"WARN: NUMA 大页分布明显不均（min={lo}, max={hi}）: "
+                    + " ".join(f"node{n}:{nr}" for n, nr, _ in node_info),
+                    file=sys.stderr,
+                )
+        if not project_running and not residual and total > free:
+            print(
+                f"WARN: HugePages_Free={free} < Total={total} 且无残留文件/本项目容器，"
+                "可能有其他进程占用大页",
+                file=sys.stderr,
+            )
+    if avail_gib < 32:
+        errors.append(f"MemAvailable 仅 {avail_gib:.1f} GiB，预留大页后内存余量过低")
+    elif avail_gib < 128:
+        print(
+            f"WARN: MemAvailable={avail_gib:.1f} GiB 偏低（建议大页预留后至少保留 128GiB 运行余量）",
+            file=sys.stderr,
+        )
+
+    print(summary)
+    if node_info:
+        print("hugepages NUMA: " + " ".join(f"node{n}:{nr}/{fr}" for n, nr, fr in node_info))
 
 
 def probe_compile_cache(real: dict[str, str], rt: dict[str, str], errors: list[str]) -> None:
@@ -672,6 +885,8 @@ def main() -> int:
             errors.append("缺少 host.yaml")
         elif not re.search(r"^  single:", open(host_yaml, encoding="utf-8").read(), re.M):
             errors.append("host.yaml 缺少 single 服务的 devices 映射")
+
+    check_hugepages(real, mode, conf, errors)
 
     if tp <= 0:
         errors.append("COMMON_TP 未设置")

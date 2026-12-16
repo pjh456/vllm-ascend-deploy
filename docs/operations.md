@@ -18,7 +18,7 @@
 | `make check HOST=node1` | 校验路径、端口、JSON、TP/world_size 一致性与 `compose config`（按 `STACK_MODE`） |
 | `make args HOST=node1 [SERVICE=decode]` | 以 `DRY_RUN=1` 打印最终参数；单实例模式默认打印 `single` |
 | `make up HOST=node1` | 执行 `check` 后按 `STACK_MODE` 启动对应 profile，并等待健康检查 |
-| `make down HOST=node1` | 停止并移除容器，同时删除 `mmc-shm` 卷 |
+| `make down HOST=node1` | 停止并移除容器，删除 `mmc-shm` 卷并清理 `/dev/hugepages` 残留 |
 | `make logs HOST=node1` | 跟踪日志 |
 | `make ps HOST=node1` | 查看状态 |
 | `make up-service HOST=node1 SERVICE=router` | 仅重建单个服务，不处理依赖服务 |
@@ -77,6 +77,13 @@
    - `TIKTOKEN_CACHE_DIR`：默认 `/tmp/data-gym-cache`（tokenizer BPE），改为 `/root/.cache/tiktoken`。
 
    `/workspace/runtime` 与 `/workspace/static_kernel_install` 属于运行期状态或已安装 kernel，不是可复用缓存，不应挂载。`VLLM_RPC_BASE_PATH`、`vllm_dist_*` 等进程间 IPC 也不应持久化。
+
+10. **MemCache host_shm 大页（`/dev/hugepages`；1.2 当前启用）**
+    - **预留计算**：按 `hosts/<host>/mmc-local.conf` 的 `world_size × dram.size` 再留 8 GiB 余量。1.2 为 `world_size=8 × 80GiB = 640GiB`，加余量共 648GiB，即 331776 个 2MiB 页。1.2 GRUB 参数为 `default_hugepagesz=2M hugepagesz=2M hugepages=331776`；重启前宿主 `HugePages_Total=0` 或未达预期时 `make check` 会失败（`HUGEPAGES_REQUIRED=true`）。
+    - **挂载与权限**：引擎（`prefill`/`decode`/`single`，通过 `x-engine`）挂载宿主 `/dev/hugepages:/dev/hugepages:rw`；`kv-meta`/`kv-master`/`router` 不挂载。持久权限用宿主 `/etc/systemd/system/dev-hugepages.mount.d/10-vllm-permissions.conf`（`[Mount] Options=uid=1500,gid=<HwHiAiUser gid>,mode=0770,pagesize=2M`）；`engine/root_init.sh` 在降权前对 `/dev/hugepages` 再做一次幂等 `chown/chmod` 兜底。
+    - **过渡兼容**：`hosts/<host>/.env` 的 `HUGEPAGES_REQUIRED=true` 开启严格校验；缺省/`false` 时 `check.py` 只打印 WARN，未预留大页（如尚未迁移的主机）时 `HugePages_Free=0`，MemFabric 回退 `/dev/shm`。1.2 已开启严格校验。
+    - **残留清理**：`/dev/hugepages` 不是 Docker volume，`down --volumes` 不会清它；hugetlbfs 文件删除后大页才归还 `HugePages_Free`。`make down` 停容器后调用 `scripts/cleanup-hugepages.sh`（一次性 `VLLM_IMAGE` root 容器删除 `/dev/hugepages/memfabric_hybrid_*`）；`make up` 启动前也会调用该脚本处理上次异常残留，但检测到仍有运行中容器挂载 `/dev/hugepages` 时自动跳过。**`up-service`/`restart-service` 单服务重启不调用清理**，避免误删另一运行中实例的大页文件；需要手动清理时可执行 `make clean-hugepages HOST=<host>`（同样有运行中容器保护）。
+    - **验证与回滚**：重启后检查 `/proc/cmdline`、`/proc/meminfo`（`HugePages_Total/Free`、`Hugepagesize=2048kB`、`Hugetlb`）、各 NUMA 节点 `hugepages-2048kB/{nr_hugepages,free_hugepages}`、`findmnt /dev/hugepages` 及权限、`/dev/hugepages/memfabric_hybrid_*` 残留；启动后应看到 `memfabric_hybrid_0..7` 各 80GiB、`HugePages_Free` 仅剩余量、容器 `/dev/shm` 不再出现 8×80GiB 文件。回滚：先 `make down HOST=<host>` 清残，恢复 `/etc/default/grub` 原备份并 `sudo update-grub` 后重启（或停栈后把各 NUMA 节点 `nr_hugepages` 写 0 临时释放），删除 systemd mount drop-in，并将 `HUGEPAGES_REQUIRED` 置回 `false`。
 
 ## 推送前检查
 
