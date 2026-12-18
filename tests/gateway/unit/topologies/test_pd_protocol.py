@@ -1,19 +1,8 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Unit tests for the PD topology recompute retry guards."""
-
+"""PD topology 协议/预算纯函数单元测试。"""
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-import pytest
-
-SHIM = Path(__file__).resolve().parents[1] / "shim"
-if str(SHIM) not in sys.path:
-    sys.path.insert(0, str(SHIM))
-
-from gateway import config  # noqa: E402
-from gateway.topologies import pd  # noqa: E402
+from gateway import config
+from gateway.topologies import pd
 
 
 def test_recompute_retry_limit_default():

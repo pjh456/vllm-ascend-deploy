@@ -2,7 +2,7 @@
 # Offline smoke test for pin_git_source (no network, no container).
 set -euo pipefail
 
-SELF_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SELF_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="$SELF_DIR/engine/common.sh"
 
 # Extract the function from common.sh (between "pin_git_source() {" and the first "^}")
