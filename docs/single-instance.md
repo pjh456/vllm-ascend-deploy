@@ -1,6 +1,6 @@
 # 单实例部署
 
-本文档描述单实例（聚合）模式的部署方式与参考配置。PD 模式与通用命令请参阅 [README](../README.md)。
+本文档描述单实例（聚合）模式的部署方式、与 PD 模式的差异及参考配置。通用命令与运行约束见 [运行与维护](operations.md)，配置体系见 [配置参考](configuration.md)，系统架构见 [架构与仓库结构](architecture.md)。
 
 ## 模式说明
 
@@ -45,7 +45,8 @@ PD 分离要求 P 与 D 各自加载一份完整骨干，并各保留一份 Engr
 ```bash
 # hosts/node1/.env
 STACK_MODE=single
-VLLM_IMAGE=quay.io/ascend/vllm-ascend:v0.30.0-a2
+# 按模型选择支持它的镜像（见文末「镜像与版本」；也可在 versions.env 中统一指定）
+VLLM_IMAGE=ascendai/vllm-ascend:v0.32.0rc1-openeuler
 
 MODEL=/data/modelscope/models/Eco-Tech/Qwen3.8-Flash-Next-w4a8
 # 使用 DFlash2 外部 draft；改用模型自带 MTP 时设置 DRAFT=、SPEC_METHOD=qwen3_5_mtp、SPEC_TOKENS=3
@@ -103,4 +104,4 @@ VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
 - **/dev/shm**：单实例模式同样使用 `mmc-shm`。启用 KV 池时需按池大小预留容量（例如 512GB 池配 `MMC_SHM_SIZE=640g`）；不启用池时约 `128g` 即可。tmpfs 按实际写入计费，上限较大不会立即占用内存。
 - **A2 上的 Union GBSA**：部分 vllm-ascend 版本将 Qwen4Exp prefill 切换到 Union GBSA，依赖 `QsaUnionInputs` 算子。该算子仅注册于 `ascend950` / `ascend910_93`，A2（`ascend910b`）镜像中不可用，会报 `aclnnQsaUnionInputs or aclnnQsaUnionInputsGetWorkspaceSize not in libopapi.so`。A2 环境需在 additional-config 中设置 `"enable_qsa_union_prefill": false`，并使用包含对应修复的 vllm-ascend 分支；A3/A5 可保持默认。
 - **DFlash2**：A2 环境需谨慎使用。文档推荐的 `num_speculative_tokens=6/8` 可能触发上游 QSA ring 断言（capacity 12 无法整除 block 512），只能降至 4；实测 K=4 相比 MTP 慢 21%–32%。A2 环境建议保持 `DRAFT=`、`SPEC_METHOD=qwen3_5_mtp`、`SPEC_TOKENS=3`。
-- **镜像与版本**：Qwen3.8-Flash-Next 需要 vllm-ascend `v0.26.0rc` 以上，推荐 `v0.32.0rc`。不要使用运行 Qwen3.6/3.8-27B 的旧镜像直接启动。
+- **镜像与版本**：Qwen3.8-Flash-Next 需要 vllm-ascend `v0.26.0rc` 以上，推荐使用含 `v0.32.0rc` 或对应修复的镜像（可按上例覆盖 `VLLM_IMAGE`；仓库默认 `versions.env` 为 nightly/vLLM 0.34，迁移该模型前需重新验证）。不要使用运行 Qwen3.6/3.8-27B 的旧镜像直接启动。

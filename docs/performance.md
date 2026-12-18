@@ -1,6 +1,6 @@
 # 性能诊断与测量记录
 
-本文档描述性能诊断工具的使用方式，并归档一次历史测量结果。部署与配置说明请参阅 [README](../README.md)。
+本文档描述性能诊断工具 `make perf` 的使用方式，并归档一次历史测量结果。部署命令见 [运行与维护](operations.md)，配置见 [配置参考](configuration.md)。
 
 ## 性能诊断
 
@@ -77,7 +77,7 @@ make perf HOST=node1 ARGS=collect      # 输出到 perf-reports/<ts>/
 - KV 池：`memcache`
 - 所有数据均在 `perf.sh` 预热之后测得
 
-解码（1024 prompt / 128 输出，`make perf ARGS=sweep`）：
+解码（1024 prompt / 128 输出，`make perf HOST=node1 ARGS=sweep`）：
 
 | 并发 | 总吞吐 | 单流 | TTFT p50 | TPOT p50 | 每步耗时 | 每步 token |
 |---|---|---|---|---|---|---|

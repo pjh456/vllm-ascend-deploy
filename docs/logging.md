@@ -9,10 +9,11 @@
 `prefill` / `decode` / `single` 容器最终都通过 `engine/log_dedupe.py` 启动 `vllm serve`：
 
 - stdout/stderr 按行合并转发；转发 SIGTERM/SIGINT/SIGHUP，并传递子进程退出码；
-- 对所有输出行做归一化去重（折叠 worker 前缀、时间戳、rank/TP/NPU 编号与数字），首次出现输出，重复行抑制；key 保存在 65536 条有界 LRU；
+- 对**所有**输出行（不只带 `(Worker_TP...)` 前缀的行——vllm-ascend logger、C++ 组件日志、tqdm 进度条没有 worker 前缀）做归一化去重：去掉进程前缀/时间戳/pid-tid，把 rank/TP/EP/NPU 编号、耗时/显存/端口等数字折叠成 `N` 得到归一化 key（压缩为 16 字节摘要）；首次出现输出，重复行抑制。key 保存在 65536 条有界 LRU（`MAX_SEEN`，内存恒定），不会在见到第 rank 次时删除 key（否则反复打印的行会在下一轮重新漏出，且无前缀日志没有 rank 标识）；
 - `ERROR` / `CRITICAL` / Traceback / `*Error*` / `*Exception*`、访问/请求日志与吞吐统计始终原样输出；
-- 去重前的全量原始行写入 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`（容器内 `/root/.cache/vllm-logs`，宿主可见），单文件超过 100MB 轮转一份 `.1`；
-- stdout 还会过滤第三方 Python `FutureWarning` 与部署侧 `VLLM_*` 变量触发的 `Unknown vLLM environment variable detected` 警告（raw 日志保留全量）。
+- tqdm 进度条从 stdout 过滤（raw 保留）；
+- 去重前的全量原始行写入 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`（容器内 `/root/.cache/vllm-logs`，宿主可见、容器重建后仍在），单文件超过 100MB 轮转一份 `.1`；`LOG_DEDUPE_RAW_DIR` 可改目录，置空关闭落盘；只有 stdout 受去重影响。
+- stdout 还会过滤第三方 Python `FutureWarning` 与其源码行，以及部署侧 `VLLM_*` 配置变量触发的 `Unknown vLLM environment variable detected` 警告（raw 日志保留全量）。`env/common.env` 仍保留 `PYTHONWARNINGS=ignore::FutureWarning`，但 torch_npu 导入时会在 `warnings.filters` 头部插入 `once/FutureWarning` 把环境变量过滤器盖掉，因此实际由 `log_dedupe.py` 在 stdout 兜底。
 - 过滤/去重规则在 `DedupeProcessor` 纯状态机中实现，`RawLog` 的目录/tag/pid/轮转阈值可注入；`main` 只负责子进程与信号转发，便于离线单测。
 
 查看：`docker logs` / `make logs HOST=<host>`。需要完整未去重内容时看 `${CACHE_ROOT}/vllm-logs/`。
@@ -22,7 +23,7 @@
 `shim/gateway/app.py` 的 `setup_logging` 把所有日志双写（日志路径来自 `GatewayConfig.lb_proxy_log_file`，即 `LB_PROXY_LOG_FILE` 启动时读取一次）：
 
 - stdout → `docker logs`（`make logs` 可见）；
-- 文件 `/tmp/pd_proxy.log`（可用环境变量 `LB_PROXY_LOG_FILE` 覆盖）。
+- 文件 `/tmp/pd_proxy.log`（可用环境变量 `LB_PROXY_LOG_FILE` 覆盖；文件名沿用历史名称）。
 
 格式：
 
@@ -193,7 +194,7 @@ req=<request_id> ip=<client_ip> api=<api> done: stream=<true|false> status=<stat
 
 ### `GET /monitor/requests?limit=100`
 
-返回最近完成的请求记录（有界历史，默认保留最近 1024 条，由 `PD_MONITOR_HISTORY_SIZE` 控制）。结果按完成顺序升序返回最近 `limit` 条。
+返回最近完成的请求记录（有界历史，默认保留最近 1024 条，由 `PD_MONITOR_HISTORY_SIZE` 控制）。响应体为 `{"mode": ..., "count": ..., "requests": [...]}`；结果按完成顺序升序返回最近 `limit` 条，`limit` 非正整数返回 400，超过历史长度时按历史长度截断。
 
 完成记录主要字段：
 
@@ -251,7 +252,7 @@ data: {"schema_version":1,"event":"request.completed","seq":42,...}
 
 ### `GET /monitor/stats`
 
-返回 registry 与本地 spool 统计：活跃数、历史条数、订阅者数、丢弃计数、spool pending/acked/bytes/dropped/write_errors/queue_depth 等。
+返回 registry 与本地 spool 统计：`mode`、registry（`active`/`history`/`events`/`subscribers`/`subscriber_dropped`/`sink_dropped`）、`backends` 就绪状态；启用 spool 时还包含 `path`、`pending`、`acked`、`pending_bytes`、`dropped_total`、`write_errors_total`、`queue_depth`、`enqueue_dropped_total`。
 
 ### `GET /monitor/backends`
 
@@ -273,7 +274,7 @@ data: {"schema_version":1,"event":"request.completed","seq":42,...}
 
 ## Gateway 指标（`GET /metrics`）
 
-`prometheus_client` 缺失时自动降级为 404/no-op：
+`PD_METRICS=0` 或 `prometheus_client` 缺失时 `/metrics` 返回 404（内部指标门面降级为 no-op）：
 
 原有指标（保持名称兼容）：
 
@@ -303,9 +304,9 @@ data: {"schema_version":1,"event":"request.completed","seq":42,...}
 - 请求路径只在 `finalize` 时对内存队列 `put_nowait`，不等待磁盘与网络；
 - 后台 `SpoolWriter` 按 `PD_MONITOR_BATCH_SIZE`（默认 200）或 `PD_MONITOR_FLUSH_INTERVAL_S`（默认 1s）批量写入 `/tmp/gateway-events/spool.db`（SQLite WAL，`synchronous=NORMAL`）；
 - 内存队列大小 `PD_MONITOR_QUEUE_SIZE`（默认 8192），满时丢弃并计数 `enqueue_dropped_total`；
-- spool 表 `gateway_events` 保存 `event_id`（主键，幂等）、`seq`、`payload_json`、`created_at`、`bytes`、`attempts`、`next_retry_at`、`acked` 等字段；
+- spool 表 `gateway_events` 保存 `event_id`（主键，幂等）、`instance_id`、`seq`、`event_type`、`payload_json`、`created_at`、`bytes`、`attempts`、`next_retry_at`、`acked`、`acked_at` 等字段；
 - spool 有界：`PD_MONITOR_SPOOL_MAX_EVENTS`（默认 100000）、`PD_MONITOR_SPOOL_MAX_BYTES`（默认 64m）、`PD_MONITOR_SPOOL_TTL`（默认 24h）；超限时先清已 ack，再删最旧未 ack 事件并计入 `dropped_total`；
-- `PD_MONITOR_SPOOL_TTL` 支持纯秒数或 `s/m/h/d` 后缀（如 `24h`），由 `load_settings()` 在启动时解析；
+- `PD_MONITOR_SPOOL_TTL` 支持纯秒数或 `s/m/h/d` 后缀（如 `24h`），由 `load_settings()` 在启动时解析；后台写入器约每 60 秒顺带执行一次 purge；
 - 正常关闭时 `SpoolWriter` 通过哨兵先刷完已出队批次并 purge，随后由 `Gateway` lifespan 显式关闭 `SqliteSpool`（所有权在 Gateway，不在 writer）。
 
 ### 预留远程数据库导出
@@ -344,3 +345,24 @@ PD_MONITOR_DB_TIMEOUT_S=2.0
 ```
 
 `PD_MONITOR_INSTANCE_ID` 可覆盖 `instance_id`（默认取 `HOST_ID` / `COMPOSE_PROJECT_NAME` / hostname）。
+
+## 调试记录配置汇总
+
+```bash
+# token capture（默认关闭）
+PD_CAPTURE_TOKEN_IDS=0
+PD_CAPTURE_DIR=/tmp/pd_capture
+PD_CAPTURE_STORE_PROMPT=0
+PD_CAPTURE_MAX_TEXT=200000
+PD_CAPTURE_MAX_TOKENS=200000
+PD_CAPTURE_VOCAB_SIZE=248320
+PD_CAPTURE_MAX_BYTES=256m
+
+# 重复/结巴现场（默认开启）
+PD_REPETITION_WATCH=1
+PD_REPETITION_DIR=/tmp/pd_repetition
+PD_REPETITION_STORE_PROMPT=0
+PD_REPETITION_SCAN_CHARS=4000
+```
+
+当前 compose 的 `router.environment` 已显式透传 `PD_MONITOR*`、`PD_CAPTURE_TOKEN_IDS`、`PD_CAPTURE_DIR=/tmp/pd_capture`、`PD_CAPTURE_STORE_PROMPT`；其余 `PD_CAPTURE_*` / `PD_REPETITION_*` 若需从 `hosts/<host>/.env` 生效，需在 `compose.yaml` 的 `router.environment` 中补充（详见 [配置参考](configuration.md)）。
