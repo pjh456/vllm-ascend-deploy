@@ -31,8 +31,9 @@ export MMC_META_CONFIG_PATH="${CONF_DIR}/mmc-meta.conf"
 export MMC_LOCAL_CONFIG_PATH="${CONF_DIR}/mmc-local.conf"
 
 # 可选：把镜像内的 vllm 固定到指定 fork 分支。
-# 镜像是 editable install（__editable__.vllm-0.33.0+empty.pth 指向该目录），
-# 换源码即生效、无需 pip 重装；不设置 VLLM_BRANCH 时使用镜像自带版本。
+# 镜像是 editable install（镜像内的 __editable__.vllm-<version>+empty.pth 指向该目录，
+# 具体版本号以镜像实际文件为准）；换源码即生效、无需 pip 重装；不设置
+# VLLM_BRANCH 时使用镜像自带版本。
 if [[ "${DRY_RUN:-0}" != "1" && -n "${VLLM_BRANCH:-}" ]]; then
   pin_git_source vllm "${VLLM_DIR:-/vllm-workspace/vllm}" \
     "${VLLM_REPO:?VLLM_REPO 未设置}" "$VLLM_BRANCH" "${VLLM_FETCH_PROXY:-}" \
