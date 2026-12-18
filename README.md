@@ -48,12 +48,13 @@ make logs HOST=node1
 测试按模块领域组织在 `tests/<module>/{unit,integration}/`，纯 CPU 运行，不依赖真实 NPU、Docker 或外部网络：
 
 ```bash
-python -m pytest -q tests
-# 仓库约定测试环境：
-/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+python -m pip install -r requirements-test.txt
+make test                    # 等价于 python -m pytest -q tests
+# 或使用已有虚拟环境：
+/path/to/venv/bin/python -m pytest -q tests
 ```
 
-测试结构、依赖注入接口与静态检查命令见 [架构与仓库结构](docs/architecture.md)「可测试性与依赖注入」及 [运行与维护](docs/operations.md)「本地测试与校验」。
+CI 使用 `.github/workflows/ci.yml`，在纯 CPU runner 上运行 pytest、Python 编译检查、shell 语法检查与 YAML 校验。测试结构、依赖注入接口与静态检查命令见 [架构与仓库结构](docs/architecture.md)「可测试性与依赖注入」及 [运行与维护](docs/operations.md)「本地测试与校验」。
 
 ## 缓存属主与编译缓存探针
 

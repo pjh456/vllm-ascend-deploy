@@ -227,9 +227,8 @@ tests/
 全量测试纯 CPU，不访问真实 NPU/Docker/外部网络，不依赖真实 sleep：
 
 ```bash
-python -m pytest -q tests
-# 或使用仓库约定的测试环境：
-/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+python -m pip install -r requirements-test.txt
+make test                    # 等价于 python -m pytest -q tests
 ```
 
-测试使用 `httpx.MockTransport`、`starlette.testclient.TestClient`（ASGI）与临时目录，Shell/check 测试通过隔离 `PATH` stub、本地 git 与 `FakeHost` 运行。
+测试使用 `httpx.MockTransport`、`starlette.testclient.TestClient`（ASGI）与临时目录，Shell/check 测试通过隔离 `PATH` stub、本地 git 与 `FakeHost` 运行。CI（`.github/workflows/ci.yml`）使用同一依赖清单与测试命令。

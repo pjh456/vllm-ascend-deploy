@@ -91,15 +91,20 @@
 测试按模块领域拆在 `tests/<module>/{unit,integration}/`，公共 fixture/构造器在 `tests/conftest.py` 与 `tests/helpers/`；无真实 NPU、Docker 或外部网络依赖，也不使用真实 sleep 等待：
 
 ```bash
-# 纯 CPU 全量测试（示例）
-/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+# 安装测试依赖（纯 CPU：pytest / fastapi / httpx / uvicorn / PyYAML）
+python -m pip install -r requirements-test.txt
 
-# 静态检查
-python -m compileall -q shim scripts engine
-bash -n engine/*.sh scripts/*.sh scripts/quality/*.sh
-# 如本机安装 PyYAML，可额外做 compose YAML 解析
-python -c "import yaml; yaml.safe_load(open('compose.yaml'))"
+# 纯 CPU 全量测试
+make test                    # 等价于 python -m pytest -q tests
+
+# 静态检查（与 CI 一致）
+python -m compileall -q shim scripts engine tests
+bash -n engine/*.sh scripts/*.sh scripts/quality/*.sh tests/shell/*.sh
+bash tests/shell/test_pin_git_source.sh
+python -c "import yaml; yaml.safe_load(open('compose.yaml')); yaml.safe_load(open('hosts/host.yaml.example'))"
 ```
+
+`.github/workflows/ci.yml` 在 push 到 `main` 与 pull request 时执行同样的测试与静态检查；依赖清单为 `requirements-test.txt`。
 
 - gateway 单测通过注入 `GatewayConfig`、`httpx.MockTransport`、fake topology/clock 覆盖配置解析、SSE/capture、spool 边界、路由/透传/错误路径；
 - `scripts/check.py` 集成测试在临时仓库 + `FakeHost` 上运行，不触碰真实 `/proc`、docker、git 远程或宿主机权限；
