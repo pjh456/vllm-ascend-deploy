@@ -13,12 +13,13 @@
 - `ERROR` / `CRITICAL` / Traceback / `*Error*` / `*Exception*`、访问/请求日志与吞吐统计始终原样输出；
 - 去重前的全量原始行写入 `${CACHE_ROOT}/vllm-logs/raw-<role>-<pid>.log`（容器内 `/root/.cache/vllm-logs`，宿主可见），单文件超过 100MB 轮转一份 `.1`；
 - stdout 还会过滤第三方 Python `FutureWarning` 与部署侧 `VLLM_*` 变量触发的 `Unknown vLLM environment variable detected` 警告（raw 日志保留全量）。
+- 过滤/去重规则在 `DedupeProcessor` 纯状态机中实现，`RawLog` 的目录/tag/pid/轮转阈值可注入；`main` 只负责子进程与信号转发，便于离线单测。
 
 查看：`docker logs` / `make logs HOST=<host>`。需要完整未去重内容时看 `${CACHE_ROOT}/vllm-logs/`。
 
 ### 2. Gateway 日志（`router`）
 
-`shim/gateway/app.py` 的 `setup_logging` 把所有日志双写：
+`shim/gateway/app.py` 的 `setup_logging` 把所有日志双写（日志路径来自 `GatewayConfig.lb_proxy_log_file`，即 `LB_PROXY_LOG_FILE` 启动时读取一次）：
 
 - stdout → `docker logs`（`make logs` 可见）；
 - 文件 `/tmp/pd_proxy.log`（可用环境变量 `LB_PROXY_LOG_FILE` 覆盖）。
@@ -304,7 +305,8 @@ data: {"schema_version":1,"event":"request.completed","seq":42,...}
 - 内存队列大小 `PD_MONITOR_QUEUE_SIZE`（默认 8192），满时丢弃并计数 `enqueue_dropped_total`；
 - spool 表 `gateway_events` 保存 `event_id`（主键，幂等）、`seq`、`payload_json`、`created_at`、`bytes`、`attempts`、`next_retry_at`、`acked` 等字段；
 - spool 有界：`PD_MONITOR_SPOOL_MAX_EVENTS`（默认 100000）、`PD_MONITOR_SPOOL_MAX_BYTES`（默认 64m）、`PD_MONITOR_SPOOL_TTL`（默认 24h）；超限时先清已 ack，再删最旧未 ack 事件并计入 `dropped_total`；
-- 正常关闭时通过哨兵先刷完已出队批次再关闭 SQLite 文件。
+- `PD_MONITOR_SPOOL_TTL` 支持纯秒数或 `s/m/h/d` 后缀（如 `24h`），由 `load_settings()` 在启动时解析；
+- 正常关闭时 `SpoolWriter` 通过哨兵先刷完已出队批次并 purge，随后由 `Gateway` lifespan 显式关闭 `SqliteSpool`（所有权在 Gateway，不在 writer）。
 
 ### 预留远程数据库导出
 

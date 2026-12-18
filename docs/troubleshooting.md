@@ -20,3 +20,7 @@
 | 首次请求 TTFT 为 1–2 分钟，之后恢复正常 | 引擎的 JIT 与建图尚未预热，先执行 `make perf HOST=... ARGS=warmup` |
 | 引擎日志报 `Failed to access hugepage dir /dev/hugepages` / 回退 `/dev/shm`，或 `/proc/meminfo` 中 `HugePages_Total=0` / `HugePages_Free is 0` | 宿主机未预留/未挂载 2M hugetlbfs：检查 `/proc/cmdline` 的 `default_hugepagesz=2M hugepagesz=2M hugepages=<N>`、`findmnt /dev/hugepages`、`HugePages_Total/Free` 与 NUMA 节点；1.2 需 `hosts/1.2/.env` 设 `HUGEPAGES_REQUIRED=true` 并重启；1.8 过渡期保持 false/缺省会回退 `/dev/shm` |
 | `make check` 报 `/dev/hugepages/memfabric_hybrid_*` 残留，或 down 后 `HugePages_Free` 未恢复 | `/dev/hugepages` 不是 Docker volume：先确认无运行中容器挂载 `/dev/hugepages`，执行 `make clean-hugepages HOST=...`（或完整 `make down`/`make up`，up 前会自动清理）；若仍不释放检查是否有其他进程占用或需重启节点 |
+| 本地 `pytest` 测试受宿主机部署环境影响 | `tests/conftest.py` 会自动清理 `PD_*`/`LB_*`/`VLLM_*`/`STACK_MODE` 等变量；新增测试应通过 `GatewayConfig` 或 `load_settings(env=...)` 显式注入配置，不要依赖宿主环境 |
+| `scripts/check.py` 报错但需要离线复现/调试 | 规则实现位于 `scripts/deploycheck/rules.py`，宿主探测集中在 `host.py`；可在临时仓库中注入 `Host` 子类运行，纯规则不读写真实 `/proc`/权限；单测入口 `tests/scripts/integration/test_check_cli.py` |
+| 修改 `engine/prefill.sh` / `decode.sh` / `single.sh` 后想快速验证参数 | 执行 `DRY_RUN=1`（`make args`）预览，或直接运行 `tests/engine/integration/test_engine_args.py`；纯函数库在 `engine/lib.sh`，可在无 HOST_ID/MODEL 的环境单独 source |
+| `PD_MONITOR_SPOOL_TTL=24h` 等配置启动失败（旧版本） | 当前 `load_settings()` 支持 `s/m/h/d` 时长后缀与纯秒数；确认使用的是重构后的 `shim/gateway/config.py` |

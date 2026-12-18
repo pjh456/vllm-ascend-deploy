@@ -43,6 +43,18 @@ make logs HOST=node1
 
 完整的前置条件、命令说明与运行约束见 [运行与维护](docs/operations.md)。
 
+## 本地测试
+
+测试按模块领域组织在 `tests/<module>/{unit,integration}/`，纯 CPU 运行，不依赖真实 NPU、Docker 或外部网络：
+
+```bash
+python -m pytest -q tests
+# 仓库约定测试环境：
+/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+```
+
+测试结构、依赖注入接口与静态检查命令见 [架构与仓库结构](docs/architecture.md)「可测试性与依赖注入」及 [运行与维护](docs/operations.md)「本地测试与校验」。
+
 ## 缓存属主与编译缓存探针
 
 引擎/router 容器不再以 root 运行最终进程：`engine/root_init.sh` 在容器内做

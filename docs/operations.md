@@ -86,6 +86,25 @@
     - **残留清理**：`/dev/hugepages` 不是 Docker volume，`down --volumes` 不会清它；hugetlbfs 文件删除后大页才归还 `HugePages_Free`。`make down` 停容器后调用 `scripts/cleanup-hugepages.sh`（一次性 `VLLM_IMAGE` root 容器删除 `/dev/hugepages/memfabric_hybrid_*`）；`make up` 启动前也会调用该脚本处理上次异常残留，但检测到仍有运行中容器挂载 `/dev/hugepages` 时自动跳过。**`up-service`/`restart-service` 单服务重启不调用清理**，避免误删另一运行中实例的大页文件；需要手动清理时可执行 `make clean-hugepages HOST=<host>`（同样有运行中容器保护）。
     - **验证与回滚**：重启后检查 `/proc/cmdline`、`/proc/meminfo`（`HugePages_Total/Free`、`Hugepagesize=2048kB`、`Hugetlb`）、各 NUMA 节点 `hugepages-2048kB/{nr_hugepages,free_hugepages}`、`findmnt /dev/hugepages` 及权限、`/dev/hugepages/memfabric_hybrid_*` 残留；启动后应看到 `memfabric_hybrid_0..7` 各 80GiB、`HugePages_Free` 仅剩余量、容器 `/dev/shm` 不再出现 8×80GiB 文件。回滚：先 `make down HOST=<host>` 清残，恢复 `/etc/default/grub` 原备份并 `sudo update-grub` 后重启（或停栈后把各 NUMA 节点 `nr_hugepages` 写 0 临时释放），删除 systemd mount drop-in，并将 `HUGEPAGES_REQUIRED` 置回 `false`。
 
+## 本地测试与校验
+
+测试按模块领域拆在 `tests/<module>/{unit,integration}/`，公共 fixture/构造器在 `tests/conftest.py` 与 `tests/helpers/`；无真实 NPU、Docker 或外部网络依赖，也不使用真实 sleep 等待：
+
+```bash
+# 纯 CPU 全量测试（示例）
+/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+
+# 静态检查
+python -m compileall -q shim scripts engine
+bash -n engine/*.sh scripts/*.sh scripts/quality/*.sh
+# 如本机安装 PyYAML，可额外做 compose YAML 解析
+python -c "import yaml; yaml.safe_load(open('compose.yaml'))"
+```
+
+- gateway 单测通过注入 `GatewayConfig`、`httpx.MockTransport`、fake topology/clock 覆盖配置解析、SSE/capture、spool 边界、路由/透传/错误路径；
+- `scripts/check.py` 集成测试在临时仓库 + `FakeHost` 上运行，不触碰真实 `/proc`、docker、git 远程或宿主机权限；
+- `engine` 测试用隔离环境执行 `DRY_RUN=1` 参数打印与本地 git `file://` 仓库，`tests/shell/test_pin_git_source.sh` 同时被 pytest 包装执行。
+
 ## 推送前检查
 
 ```bash

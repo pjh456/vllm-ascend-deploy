@@ -1,6 +1,6 @@
 # 文档索引
 
-- [架构与仓库结构](architecture.md)：统一网关、PD / 单实例拓扑、接口契约与目录说明。
+- [架构与仓库结构](architecture.md)：统一网关、PD / 单实例拓扑、接口契约、依赖注入与测试组织说明。
 - [日志与监控](logging.md)：引擎与 gateway 日志格式、字段口径、指标、调试 capture 与监控接入点。
 - [配置参考](configuration.md)：三层环境变量、参数命名约定、路径约定、源码分支切换、额外 Python 包、additional-config 叠加与 KV 连接器选择。
 - [单实例部署](single-instance.md)：单实例模式切换、与 PD 模式的差异，以及 Qwen3.8-Flash-Next 参考配置。

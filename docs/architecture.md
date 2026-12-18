@@ -35,6 +35,8 @@
 ```
 
 - **router/gateway**：对外接口契约的唯一实现方。生成请求经统一校验、inflight 限制、取消与释放、响应中继（SSE/非流式归一化）、观测指标和日志。
+  - 进程入口 `shim/router_entry.py` 调用 `gateway.config.load_settings()` 把环境变量一次性读入可注入的 `GatewayConfig`；`app.py` 只负责生命周期与生成请求编排，HTTP 适配位于 `routes/`（`core.py`、`monitor.py`、`passthrough.py`），纯请求逻辑位于 `request.py`，启动日志 tail 位于 `startup_logs.py`。
+  - 各组件（`Backend`/`ReadinessMonitor`、`RequestRegistry`、`SqliteSpool`/`SpoolWriter`/`BatchExporter`、capture、metrics）接收显式配置/回调/客户端，不在运行时散读全局环境变量；所有原有环境变量名保持不变。
 - **PDTopology**：`STACK_MODE=pd` 时使用。一次请求拆成 P → D 两跳：P 执行 prefill 并返回 `kv_transfer_params`，D 按参数拉取 KV 后逐 token 生成；PD 专属的请求改写、重试与 recompute 续写全部封装在该适配器内。
 - **SingleTopology**：`STACK_MODE=single` 时使用。一次请求直达 `single` 引擎，不注入 `kv_transfer_params`、不修改 `max_tokens`、不做 prefill/recompute。
 - **kv-master / kv-meta**：提供 KV 传输与缓存池的元数据服务，独立于推理引擎生命周期。单实例模式也会启动 `kv-meta`（profile 为 `["pd", "single"]`，且 `single` 显式 `depends_on` 它）。
@@ -122,44 +124,57 @@ client → router :8080 → single :8300 → client
 ├── env/
 │   └── common.env               # 与加速器无关的通用环境变量（提交）
 ├── engine/
-│   ├── common.sh                # 派生值、库路径、额外包安装、capture 计算
-│   ├── build_args.sh            # 环境变量 -> vLLM CLI 参数
+│   ├── lib.sh                   # 纯函数库：参数生成、capture/compilation、pin_git_source（无顶层副作用）
+│   ├── common.sh                # 运行时初始化：派生值、git pin、缓存探针、pip、LD_PRELOAD
+│   ├── build_args.sh            # 兼容入口：加载 lib.sh
 │   ├── root_init.sh             # 容器 root 阶段后 setpriv 降权到 vllm 账号
-│   ├── log_dedupe.py            # 引擎日志 supervisor（去重/原始落盘/信号转发）
+│   ├── log_dedupe.py            # 引擎日志 supervisor（DedupeProcessor 纯状态机 + RawLog + 子进程转发）
 │   ├── prefill.sh               # PD 模式：exec log_dedupe.py -- vllm serve
 │   ├── decode.sh                # PD 模式：exec log_dedupe.py -- vllm serve
 │   └── single.sh                # 单实例模式：exec log_dedupe.py -- vllm serve
 ├── shim/
 │   ├── gateway/
-│   │   ├── app.py               # 统一 HTTP 契约、请求生命周期、响应中继
+│   │   ├── app.py               # Gateway 生命周期、生成请求编排、create_app/main
+│   │   ├── request.py           # 纯逻辑：错误载荷、usage 注入/隐藏、响应块观测、SSE 中继
+│   │   ├── routes/              # FastAPI 适配：core / monitor / passthrough 路由注册
 │   │   ├── contracts.py         # Topology 协议、RequestContext、错误类型、透传白名单
-│   │   ├── backends.py          # 后端客户端与通用就绪轮询
-│   │   ├── config.py            # 环境变量与 GatewayConfig
+│   │   ├── backends.py          # 后端客户端与就绪轮询（可注入 settings/client/回调）
+│   │   ├── config.py            # load_settings() 与完整 GatewayConfig
 │   │   ├── monitor.py           # 活跃请求 registry、完成历史、SSE 事件总线
 │   │   ├── spool.py             # SQLite 本地事件缓存、批处理与远程 exporter 预留
-│   │   ├── capture.py           # token capture / repetition 调试记录
+│   │   ├── capture.py           # token capture / repetition 调试记录（CaptureWriter 注入）
 │   │   ├── sse.py               # SSE/JSON 编解码与 OutputEvent
-│   │   ├── metrics.py           # Prometheus 指标
+│   │   ├── metrics.py           # Prometheus Metrics 门面（enabled 由配置注入）
+│   │   ├── startup_logs.py      # P/D 启动日志 tail（可注入 sleep）
 │   │   └── topologies/
 │   │       ├── pd.py            # P-first PD 拓扑
 │   │       └── single.py        # 单实例一跳拓扑
 │   ├── load_balance_proxy_layerwise_server_example.py
 │   │                            # 官方 D-first layerwise proxy（ROUTER_IMPL=layerwise）
-│   └── router_entry.py          # 按 STACK_MODE/ROUTER_IMPL 启动 gateway 或 layerwise proxy
+│   └── router_entry.py          # 启动模式选择（parse/resolve/build_config/create_topology 可单测）
 ├── router/
 │   └── Dockerfile               # 可选：vllm-router 镜像（当前未使用）
 ├── scripts/
 │   ├── init.sh                  # 生成 hosts/<host>/ 模板
-│   ├── check.py                 # 配置自检、权限/账号与编译缓存戳检查
+│   ├── check.py                 # CLI 入口：编排 deploycheck 规则与宿主适配器
+│   ├── deploycheck/
+│   │   ├── config.py            # 环境/大小/路径/kv connector 纯解析
+│   │   ├── rules.py             # 纯配置规则校验（无 I/O 副作用）
+│   │   ├── host.py              # 宿主探测适配器（文件 / /proc / docker / git / getent）
+│   │   ├── hugepages.py         # hugepages 纯评估
+│   │   ├── actions.py           # 权限修复/建账号等显式副作用动作
+│   │   └── compile_cache.py     # 编译缓存戳探针（Host 注入，可离线测试）
 │   ├── setup-vllm-user.sh       # 创建引擎专用 vllm 服务账号（默认 uid 1500）
-│   ├── bench.py                 # 基准测试
+│   ├── bench.py                 # 基准测试（session 可注入，requests 可选）
 │   ├── bench_long.py            # 长 prompt 冷启动基准
 │   ├── kv_stress.py             # KV 池压力/稳定性工具
 │   ├── kv_watch.sh              # 跟踪 P/D/router 的 KV/offload 日志
 │   ├── perf.sh                  # 性能诊断入口（直连引擎内部端口）
 │   ├── trace_top.py             # trace 算子耗时汇总
+│   ├── npu-irq-affinity.py      # 宿主机 NPU SQ/CQ IRQ 亲和性设置
 │   └── quality/                 # evalscope 精度 gate 与结果对比脚本
-├── tests/                       # gateway/topology 回归测试与 pin_git_source 冒烟测试
+├── tests/                       # 模块化测试树（见下）
+├── pytest.ini                   # pytest 配置（testpaths=tests）
 ├── systemd/
 │   └── vllm-stack@.service      # 开机启动（配合 restart: "no"）
 ├── docs/                        # 架构、日志、配置、运维、性能与故障排查文档
@@ -182,3 +197,39 @@ client → router :8080 → single :8300 → client
 ```
 
 仓库只保留 `*.example` 模板。真实的 `hosts/<host>/` 与 `versions.env` 由 `make init` 生成，并被 `.gitignore` 忽略。
+
+
+## 可测试性与依赖注入
+
+- **配置**：`gateway/config.py` 的 `GatewayConfig` 覆盖全部 gateway 运行参数，`load_settings(env=None)` 解析环境变量（变量名与旧实现完全一致，`PD_MONITOR_SPOOL_TTL` 支持 `24h` 等时长后缀）；`router_entry.build_config` 叠加 CLI 覆盖。兼容旧模块级常量访问通过惰性 `config.__getattr__` 提供。
+- **HTTP/业务分离**：`app.py` 保留 `Gateway` 对外方法但委托给 `routes/*` 与 `request.py`；`routes` 只做 FastAPI 适配，Monitor 的鉴权/参数校验/SSE 与透传 header 过滤/fan-out 可独立单测。
+- **组件注入**：`Backend`/`ReadinessMonitor` 接收 `cfg`、`client`、`on_ready_change`、`sleep`；拓扑接收 `sleep_fn`/`random_fn`/`enable_startup_logs`；`RequestRegistry`/`SqliteSpool`/`SpoolWriter`/`BatchExporter` 显式接收配置；`SpoolWriter` 只停后台任务并 purge，`SqliteSpool.close()` 由 `Gateway` lifespan 负责。`capture` 通过 `CaptureWriter` 写入，`metrics` 通过 `Metrics(enabled=...)` 门控。
+- **脚本拆分**：`scripts/check.py` 仅是 CLI 编排；`scripts/deploycheck/rules.py` 为纯规则校验（文件查找/JSON 解析通过 `fs` 读取），宿主访问集中在 `host.py`，副作用集中在 `actions.py`/`compile_cache.py`，因此可用临时仓库 + `FakeHost` 离线测试。
+- **Engine**：`engine/lib.sh` 无顶层副作用（可在干净环境直接 `source` 做纯函数/参数生成测试）；`engine/common.sh` 保留运行时初始化并在开头 source `lib.sh`；`engine/build_args.sh` 只是兼容入口。`engine/log_dedupe.py` 的过滤/去重规则抽为 `DedupeProcessor` 纯状态机，`RawLog` 目录/tag/pid/轮转阈值可注入。
+
+## 测试组织与运行
+
+测试按模块领域分为 `unit` 与 `integration`，生产模块与测试文件逐一对应；公共构造器在 `tests/helpers/`，`tests/conftest.py` 负责把 `shim` 加入 `sys.path` 并清理宿主部署环境变量（`PD_*`/`LB_*`/`VLLM_*`/`STACK_MODE` 等）：
+
+```text
+tests/
+├── conftest.py / helpers/
+├── gateway/unit/        # config/contracts/sse/capture/metrics/backends/monitor/spool/request/
+│                        # startup_logs/app_lifecycle/monitor_handlers/passthrough/topologies
+├── gateway/integration/ # single/pd flow、monitor、FastAPI ASGI routes
+├── router/unit/         # router_entry 解析/拓扑选择/exec 分支
+├── engine/unit|integration/  # log_dedupe、shell 语法、lib/参数 golden、pin_git_source
+├── scripts/unit|integration/ # check 规则/宿主适配/hugepages/CLI、bench、kv_stress、trace、compare、irq、init.sh
+├── config/unit/         # 模板合法性、compose 静态契约
+└── shell/               # 可独立运行的 shell 冒烟脚本（同样被 pytest 包装执行）
+```
+
+全量测试纯 CPU，不访问真实 NPU/Docker/外部网络，不依赖真实 sleep：
+
+```bash
+python -m pytest -q tests
+# 或使用仓库约定的测试环境：
+/tmp/opencode/vllm-test-venv/bin/python -m pytest -q tests
+```
+
+测试使用 `httpx.MockTransport`、`starlette.testclient.TestClient`（ASGI）与临时目录，Shell/check 测试通过隔离 `PATH` stub、本地 git 与 `FakeHost` 运行。

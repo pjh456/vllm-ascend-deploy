@@ -12,11 +12,11 @@
 | `hosts/<host>/runtime.env` | 加速器/镜像相关变量（`HCCL_*`、`ASCEND_*`、`PYTORCH_NPU_ALLOC_CONF`） | 否 |
 | `hosts/<host>/.env` | IP、网卡、端口、模型路径、引擎参数、KV 连接器 | 否 |
 
-`HCCL_IF_IP`、`GLOO_SOCKET_IFNAME`、`TP_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME` 由 `BIND_IP` 与 `NIC` 在 `engine/common.sh` 中派生，无需重复配置。
+`HCCL_IF_IP`、`GLOO_SOCKET_IFNAME`、`TP_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME` 由 `BIND_IP` 与 `NIC` 在 `engine/common.sh` 中派生，无需重复配置；纯参数/网格函数位于 `engine/lib.sh`（可在干净环境单独 source 测试）。
 
 ## 参数命名约定
 
-`engine/build_args.sh` 将环境变量转换为 CLI 参数：
+环境变量到 CLI 参数的转换由 `engine/lib.sh` 实现（`engine/build_args.sh` 保留为兼容加载入口），规则：
 
 | 写法 | 结果 |
 |---|---|
@@ -49,13 +49,13 @@
 
 建议在启动前使用 `make args` 预览拼装结果。无法识别的变量会作为 `--flag` 传给 vLLM 并导致启动报错。
 
-监控接口与本地事件缓存相关环境变量（`PD_MONITOR*`）由 router/gateway 读取，详见 [日志与监控](logging.md)；它们都以注释形式列在 `hosts/.env.example` 中，按需取消注释启用。
+监控接口与本地事件缓存相关环境变量（`PD_MONITOR*`）由 router/gateway 在启动时经 `gateway.config.load_settings()` 一次性读入 `GatewayConfig`，详见 [日志与监控](logging.md)；它们都以注释形式列在 `hosts/.env.example` 中，按需取消注释启用。环境变量名保持不变；`PD_MONITOR_SPOOL_TTL` 支持 `24h` 等时长后缀。
 
 ## 路径约定
 
 - `MODEL_ROOT` 原样挂载到容器内同名路径，`MODEL` 与 `DRAFT` 必须位于其下。
 - 仓库以只读方式挂载到容器内 `/opt/vllm`，因此 `@` 参数应写成 `/opt/vllm/hosts/<host>/...`。
-- `check.py` 会将容器内 `/opt/vllm/...` 映射回仓库根目录进行存在性校验。
+- `check.py`（CLI 编排入口，规则与宿主适配器在 `scripts/deploycheck/`）会将容器内 `/opt/vllm/...` 映射回仓库根目录进行存在性校验。
 
 ## 切换 vLLM / vllm-ascend 源码分支
 
