@@ -4,23 +4,21 @@ from __future__ import annotations
 import asyncio
 import json
 
-from gateway import config
 from gateway.app import Gateway
 from gateway.topologies.single import SingleTopology
 from tests.helpers.backends import DummyClient
-from tests.helpers.gateway import make_cfg
+from tests.helpers.gateway import make_cfg, make_single_gateway
 from tests.helpers.http import body_of, get_request, make_request
 
 
 def _make_gateway(monkeypatch) -> tuple[Gateway, SingleTopology]:
-    monkeypatch.setattr(config, "MONITOR_SPOOL_DIR", "")
-    monkeypatch.setattr(config, "MONITOR_TOKEN", "")
-    monkeypatch.setattr(config, "MONITOR_ENABLED", True)
-    monkeypatch.setattr(config, "CAPTURE_TOKEN_IDS", False)
-    monkeypatch.setattr(config, "REPETITION_WATCH", False)
-    topology = SingleTopology(make_cfg(), "127.0.0.1", 3, client=DummyClient())
-    topology.monitor.set_ready("single", True)
-    return Gateway(topology, make_cfg()), topology
+    return make_single_gateway(
+        monitor_spool_dir="",
+        monitor_token="",
+        monitor_enabled=True,
+        capture_token_ids=False,
+        repetition_watch=False,
+    )
 
 
 def test_stream_usage_injection_hides_internal_usage_chunk(monkeypatch):
@@ -170,7 +168,7 @@ def test_registry_event_bus_and_monitor_auth(monkeypatch):
         gateway.registry.unsubscribe(queue)
         assert gateway.registry.events_since(started["seq"])[0]["event"] == "request.completed"
 
-        monkeypatch.setattr(config, "MONITOR_TOKEN", "secret")
+        gateway.cfg.monitor_token = "secret"
         assert gateway.handle_monitor_active(get_request()).status_code == 401
         assert (
             gateway.handle_monitor_active(get_request(auth="Bearer secret")).status_code

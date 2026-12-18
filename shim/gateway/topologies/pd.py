@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
 import time
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 import httpx
 
-from .. import config
+from .. import metrics
 from ..backends import Backend, ReadinessMonitor
+from ..config import GatewayConfig
 from ..contracts import (
     PASSTHROUGH_PATHS,
     BackendUnavailable,
@@ -20,6 +20,7 @@ from ..contracts import (
     UpstreamHTTPError,
     auth_headers,
 )
+from ..startup_logs import StartupLogTailer
 from ..sse import (
     OutputEvent,
     aclose_quietly,
@@ -39,10 +40,13 @@ def recompute_max_tokens(origin_max_tokens: int, completion_tokens: int, retry_c
 
 
 def recompute_retry_budget(
-    origin_max_tokens: int, completion_tokens: int, retry_count: int
+    origin_max_tokens: int,
+    completion_tokens: int,
+    retry_count: int,
+    max_retries: int = 3,
 ) -> int | None:
     """返回本轮重算的 max_tokens; 超过重试上限时返回 None (调用方终止)."""
-    if retry_count > config.MAX_RECOMPUTE_RETRIES:
+    if retry_count > max_retries:
         return None
     return recompute_max_tokens(origin_max_tokens, completion_tokens, retry_count)
 
@@ -112,10 +116,11 @@ def _set_recompute_prompt(
     return False
 
 
-def startup_log_paths() -> tuple[tuple[str, str], ...]:
+def startup_log_paths(cfg: GatewayConfig | None = None) -> tuple[tuple[str, str], ...]:
+    cfg = cfg or GatewayConfig()
     return (
-        ("Prefill", os.environ.get("QWEN36_PREFILL_LOG", "/tmp/qwen36_pd_prefill.log")),
-        ("Decode", os.environ.get("QWEN36_DECODE_LOG", "/tmp/qwen36_pd_decode.log")),
+        ("Prefill", cfg.qwen36_prefill_log),
+        ("Decode", cfg.qwen36_decode_log),
     )
 
 
@@ -124,29 +129,51 @@ class PDTopology:
 
     def __init__(
         self,
-        cfg: config.GatewayConfig,
+        cfg: GatewayConfig,
         prefiller_host: str,
         prefiller_port: int,
         decoder_host: str,
         decoder_port: int,
         prefill_client: httpx.AsyncClient | None = None,
         decode_client: httpx.AsyncClient | None = None,
+        *,
+        enable_startup_logs: bool = True,
+        sleep_fn: Callable[[float], object] | None = None,
+        random_fn: Callable[[], float] | None = None,
+        log_paths: tuple[tuple[str, str], ...] | None = None,
     ) -> None:
         self.cfg = cfg
         self.prefiller = (prefiller_host, prefiller_port)
         self.decoder = (decoder_host, decoder_port)
+        self.metrics = metrics.Metrics(cfg.metrics_enabled)
         self.prefill_backend = Backend(
-            "prefill", prefiller_host, prefiller_port, client=prefill_client, display_name="Prefill"
+            "prefill",
+            prefiller_host,
+            prefiller_port,
+            client=prefill_client,
+            display_name="Prefill",
+            cfg=cfg,
         )
         self.decode_backend = Backend(
-            "decode", decoder_host, decoder_port, client=decode_client, display_name="Decode"
+            "decode",
+            decoder_host,
+            decoder_port,
+            client=decode_client,
+            display_name="Decode",
+            cfg=cfg,
         )
         self.prefill_client = self.prefill_backend.client
         self.decode_client = self.decode_backend.client
         self.monitor = ReadinessMonitor(
             {"prefill": self.prefill_backend, "decode": self.decode_backend},
             cfg.backend_check_interval,
+            cfg=cfg,
+            on_ready_change=self.metrics.set_backend_ready,
         )
+        self._sleep = sleep_fn or asyncio.sleep
+        self._random = random_fn or random.random
+        self._enable_startup_logs = enable_startup_logs
+        self._log_paths = log_paths or startup_log_paths(cfg)
         self._tail_task: asyncio.Task | None = None
 
     def backend_readiness(self) -> dict[str, bool]:
@@ -173,7 +200,8 @@ class PDTopology:
 
     async def start(self) -> None:
         self.monitor.start()
-        self._tail_task = asyncio.create_task(self.tail_startup_logs())
+        if self._enable_startup_logs:
+            self._tail_task = asyncio.create_task(self.tail_startup_logs())
 
     async def close(self) -> None:
         if self._tail_task is not None:
@@ -185,54 +213,21 @@ class PDTopology:
         await self.decode_backend.aclose()
 
     async def tail_startup_logs(self) -> None:
-        """把 P/D 启动日志带前缀转发到 stdout (docker logs 可见)。
-
-        两者都 ready 后停止; 某个后端一直不起时 tail 持续进行 (崩溃循环时最
-        需要这些日志)。从文件头开始读, 因此代理启动前已产生的日志会一次性补发。
-        """
-        paths = startup_log_paths()
-        pos = {path: 0 for _tag, path in paths}
-        buf = {path: b"" for _tag, path in paths}
-        while not self.is_ready():
-            for tag, path in paths:
-                try:
-                    size = os.path.getsize(path)
-                except OSError:
-                    continue
-                if size < pos[path]:  # 文件被截断/轮转
-                    pos[path] = 0
-                    buf[path] = b""
-                if size == pos[path]:
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        f.seek(pos[path])
-                        data = f.read(size - pos[path])
-                except OSError as e:
-                    logger.warning("startup log tail %s: %s", path, e)
-                    continue
-                pos[path] = size
-                chunk = buf[path] + data
-                while b"\n" in chunk:
-                    line, chunk = chunk.split(b"\n", 1)
-                    buf[path] = chunk
-                    text = line.decode("utf-8", errors="replace").rstrip("\r")
-                    if text:
-                        logger.info("[%s] %s", tag, text)
-            await asyncio.sleep(1.0)
-        logger.info("Both backends ready; stopping startup log tail")
+        """把 P/D 启动日志带前缀转发到 stdout (docker logs 可见)。"""
+        tailer = StartupLogTailer(self._log_paths, sleep=self._sleep)
+        await tailer.tail(self.is_ready)
 
     async def send_prefill_request(
         self, api: str, req_data: dict, request_id: str
     ) -> httpx.Response:
         payload = build_prefill_request(req_data)
-        headers = auth_headers(request_id)
+        headers = auth_headers(request_id, self.cfg.openai_api_key)
         max_attempts = max(1, self.cfg.max_retries)
         timeout = httpx.Timeout(
-            connect=config.CONNECT_TIMEOUT_S,
-            read=config.PREFILL_TIMEOUT_S,
-            write=config.WRITE_TIMEOUT_S,
-            pool=config.CONNECT_TIMEOUT_S,
+            connect=self.cfg.connect_timeout_s,
+            read=self.cfg.prefill_timeout_s,
+            write=self.cfg.write_timeout_s,
+            pool=self.cfg.connect_timeout_s,
         )
         for attempt in range(1, max_attempts + 1):
             try:
@@ -250,13 +245,13 @@ class PDTopology:
                     raise
                 logger.warning("req=%s prefill attempt %d failed: %s", request_id, attempt, exc)
             delay = max(self.cfg.prefill_retry_delay, self.cfg.retry_delay) * (2 ** (attempt - 1))
-            await asyncio.sleep(delay * (0.5 + random.random() * 0.5))
+            await self._sleep(delay * (0.5 + self._random() * 0.5))
 
     async def stream_decode_response(
         self, api: str, req_data: dict, request_id: str
     ) -> AsyncIterator[bytes]:
         """解码流。仅允许在首个 chunk 发出之前重试; 发出后绝不重试."""
-        headers = auth_headers(request_id)
+        headers = auth_headers(request_id, self.cfg.openai_api_key)
         max_attempts = max(1, self.cfg.max_retries)
         for attempt in range(1, max_attempts + 1):
             first_chunk_sent = False
@@ -294,7 +289,7 @@ class PDTopology:
                     raise
                 logger.warning("req=%s decode attempt %d failed: %s", request_id, attempt, exc)
             delay = self.cfg.retry_delay * (2 ** (attempt - 1))
-            await asyncio.sleep(delay * (0.5 + random.random() * 0.5))
+            await self._sleep(delay * (0.5 + self._random() * 0.5))
 
     @staticmethod
     async def _replay_first_chunk(
@@ -462,20 +457,23 @@ class PDTopology:
                             retry_count += 1
                             ctx.retry_count = retry_count
                             budget = recompute_retry_budget(
-                                origin_max_tokens, completion_tokens, retry_count
+                                origin_max_tokens,
+                                completion_tokens,
+                                retry_count,
+                                self.cfg.max_recompute_retries,
                             )
                             if budget is None:
                                 logger.error(
                                     "req=%s recompute retry limit %d hit; terminating",
                                     request_id,
-                                    config.MAX_RECOMPUTE_RETRIES,
+                                    self.cfg.max_recompute_retries,
                                 )
                                 yield OutputEvent(
                                     obj={
                                         "error": {
                                             "message": (
                                                 "KV recompute retry limit "
-                                                f"({config.MAX_RECOMPUTE_RETRIES}) exceeded"
+                                                f"({self.cfg.max_recompute_retries}) exceeded"
                                             ),
                                             "type": "recompute_retry_exhausted",
                                             "code": "recompute_retry_exhausted",
@@ -565,7 +563,9 @@ class PDTopology:
         for name, backend in (("prefill", self.prefill_backend), ("decode", self.decode_backend)):
             try:
                 resp = await backend.client.get(
-                    "/v1/models", headers=auth_headers(request_id), timeout=3.0
+                    "/v1/models",
+                    headers=auth_headers(request_id, self.cfg.openai_api_key),
+                    timeout=3.0,
                 )
                 resp.raise_for_status()
                 return resp.content

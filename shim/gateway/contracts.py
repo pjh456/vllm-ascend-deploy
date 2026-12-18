@@ -1,7 +1,6 @@
 """Gateway 与拓扑适配器之间的稳定契约。"""
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, AsyncIterator, Protocol
 
@@ -172,11 +171,8 @@ class Topology(Protocol):
     def backend_client(self, role: str): ...
 
 
-def auth_headers(request_id: str) -> dict[str, str]:
-    import os
-
+def auth_headers(request_id: str, api_key: str = "") -> dict[str, str]:
     headers = {"X-Request-Id": request_id}
-    api_key = os.environ.get("OPENAI_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
@@ -187,6 +183,3 @@ def next_req_id() -> str:
 
     return str(uuid.uuid4())
 
-
-def utc_now() -> float:
-    return time.time()

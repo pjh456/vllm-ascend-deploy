@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 import httpx
 
-from .. import config
+from .. import metrics
 from ..backends import Backend, ReadinessMonitor
+from ..config import GatewayConfig
 from ..contracts import (
     PASSTHROUGH_PATHS,
     BackendUnavailable,
@@ -28,14 +29,27 @@ class SingleTopology:
 
     def __init__(
         self,
-        cfg: config.GatewayConfig,
+        cfg: GatewayConfig,
         host: str,
         port: int,
         client: httpx.AsyncClient | None = None,
+        *,
+        sleep_fn: Callable[[float], object] | None = None,
+        random_fn: Callable[[], float] | None = None,
     ) -> None:
         self.cfg = cfg
-        self.backend = Backend("single", host, port, client=client, display_name="Single")
-        self.monitor = ReadinessMonitor({"single": self.backend}, cfg.backend_check_interval)
+        self.metrics = metrics.Metrics(cfg.metrics_enabled)
+        self.backend = Backend(
+            "single", host, port, client=client, display_name="Single", cfg=cfg
+        )
+        self._sleep = sleep_fn or asyncio.sleep
+        self._random = random_fn or random.random
+        self.monitor = ReadinessMonitor(
+            {"single": self.backend},
+            cfg.backend_check_interval,
+            cfg=cfg,
+            on_ready_change=self.metrics.set_backend_ready,
+        )
 
     def backend_readiness(self) -> dict[str, bool]:
         return self.monitor.snapshot()
@@ -64,7 +78,7 @@ class SingleTopology:
     ) -> AsyncIterator[bytes]:
         """单后端流式请求；首个 chunk 发出前允许按配置重试。"""
         max_attempts = max(1, self.cfg.max_retries)
-        headers = auth_headers(request_id)
+        headers = auth_headers(request_id, self.cfg.openai_api_key)
         for attempt in range(1, max_attempts + 1):
             first_chunk_sent = False
             try:
@@ -115,7 +129,7 @@ class SingleTopology:
                 finally:
                     await response.aclose()
             delay = self.cfg.retry_delay * (2 ** (attempt - 1))
-            await asyncio.sleep(delay * (0.5 + random.random() * 0.5))
+            await self._sleep(delay * (0.5 + self._random() * 0.5))
 
     async def open_generation(
         self, api: str, payload: dict, ctx: RequestContext
@@ -153,7 +167,9 @@ class SingleTopology:
     async def fetch_models(self, request_id: str) -> bytes:
         try:
             resp = await self.backend.client.get(
-                "/v1/models", headers=auth_headers(request_id), timeout=3.0
+                "/v1/models",
+                headers=auth_headers(request_id, self.cfg.openai_api_key),
+                timeout=3.0,
             )
             resp.raise_for_status()
             return resp.content

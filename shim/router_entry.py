@@ -68,10 +68,13 @@ def main() -> None:
     args = parse_args()
     mode = args.mode.strip().lower()
 
-    from gateway import app as gateway_app
-    from gateway.config import GatewayConfig
+    from dataclasses import replace
 
-    cfg = GatewayConfig(
+    from gateway import app as gateway_app
+    from gateway.config import load_settings
+
+    cfg = replace(
+        load_settings(),
         host=args.host,
         port=args.port,
         max_retries=args.max_retries,

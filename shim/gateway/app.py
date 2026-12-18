@@ -17,8 +17,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
-from . import config, metrics
-from .capture import _TokenCapture, _maybe_record_repetition
+from . import metrics
+from .capture import TokenCapture, maybe_record_repetition
+from .config import GatewayConfig
 from .contracts import (
     PASSTHROUGH_PATHS,
     BackendUnavailable,
@@ -40,15 +41,13 @@ from .sse import (
 logger = logging.getLogger("gateway")
 
 
-def setup_logging(log_level: str) -> None:
+def setup_logging(log_level: str, log_file: str = "/tmp/pd_proxy.log") -> None:
     """双写: 日志文件 + stdout (容器 runtime 捕获 stdout -> docker logs)."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)
     fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
-    file_handler = logging.FileHandler(
-        os.environ.get("LB_PROXY_LOG_FILE", "/tmp/pd_proxy.log"), encoding="utf-8"
-    )
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
     file_handler.setFormatter(fmt)
     stream_handler = logging.StreamHandler(sys.stdout)
     stream_handler.setFormatter(fmt)
@@ -104,12 +103,15 @@ def _sse_event_bytes(event: dict) -> bytes:
 
 
 class Gateway:
-    def __init__(self, topology: Topology, cfg: config.GatewayConfig) -> None:
+    def __init__(self, topology: Topology, cfg: GatewayConfig) -> None:
         self.topology = topology
         self.cfg = cfg
+        self.metrics = metrics.Metrics(cfg.metrics_enabled)
         self.active_requests = 0
         self.total_requests = 0
-        self.registry = RequestRegistry(topology.name, on_completed=self._on_completed_event)
+        self.registry = RequestRegistry(
+            topology.name, on_completed=self._on_completed_event, cfg=cfg
+        )
         self._spool: SqliteSpool | None = None
         self._spool_writer: SpoolWriter | None = None
 
@@ -122,15 +124,15 @@ class Gateway:
     def build_app(self) -> FastAPI:
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
-            metrics.set_inflight(0)
-            metrics.set_active_requests(self.topology.name, 0)
+            self.metrics.set_inflight(0)
+            self.metrics.set_active_requests(self.topology.name, 0)
             for role in self.topology.backend_readiness():
-                metrics.set_backend_ready(role, False)
+                self.metrics.set_backend_ready(role, False)
             await self.topology.start()
-            if config.MONITOR_SPOOL_DIR:
-                spool_path = os.path.join(config.MONITOR_SPOOL_DIR, "spool.db")
-                spool = SqliteSpool(spool_path)
-                writer = SpoolWriter(spool)
+            if self.cfg.monitor_spool_dir:
+                spool_path = os.path.join(self.cfg.monitor_spool_dir, "spool.db")
+                spool = SqliteSpool(spool_path, cfg=self.cfg)
+                writer = SpoolWriter(spool, cfg=self.cfg)
                 writer.start()
                 self._spool = spool
                 self._spool_writer = writer
@@ -142,9 +144,15 @@ class Gateway:
                 yield
             finally:
                 if self._spool_writer is not None:
-                    await self._spool_writer.stop()
-                    self._spool_writer = None
-                    self._spool = None
+                    try:
+                        await self._spool_writer.stop()
+                    finally:
+                        self._spool_writer = None
+                if self._spool is not None:
+                    try:
+                        await asyncio.to_thread(self._spool.close)
+                    finally:
+                        self._spool = None
                 await self.topology.close()
 
         app = FastAPI(lifespan=lifespan)
@@ -170,7 +178,7 @@ class Gateway:
 
         @app.get("/metrics")
         async def handle_metrics():
-            rendered = metrics.render()
+            rendered = self.metrics.render()
             if rendered is None:
                 return JSONResponse(status_code=404, content={"error": "metrics disabled"})
             payload, content_type = rendered
@@ -254,8 +262,8 @@ class Gateway:
             )
 
     async def handle_reset_prefix_cache(self, request: Request) -> Response:
-        if config.RESET_TOKEN:
-            if request.headers.get("authorization", "") != f"Bearer {config.RESET_TOKEN}":
+        if self.cfg.reset_token:
+            if request.headers.get("authorization", "") != f"Bearer {self.cfg.reset_token}":
                 return JSONResponse(status_code=401, content={"error": "unauthorized"})
         params = dict(request.query_params)
         failures = await self.topology.reset_prefix_cache(params)
@@ -264,12 +272,11 @@ class Gateway:
         return Response(status_code=200)
 
     # ---- 监控接口 -----------------------------------------------------------
-    @staticmethod
-    def _monitor_guard(request: Request) -> Response | None:
-        if not config.MONITOR_ENABLED:
+    def _monitor_guard(self, request: Request) -> Response | None:
+        if not self.cfg.monitor_enabled:
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
-        if config.MONITOR_TOKEN:
-            if request.headers.get("authorization", "") != f"Bearer {config.MONITOR_TOKEN}":
+        if self.cfg.monitor_token:
+            if request.headers.get("authorization", "") != f"Bearer {self.cfg.monitor_token}":
                 return JSONResponse(status_code=401, content={"error": "unauthorized"})
         return None
 
@@ -318,7 +325,7 @@ class Gateway:
             return JSONResponse(status_code=400, content={"error": "limit 必须是正整数"})
         if limit <= 0:
             return JSONResponse(status_code=400, content={"error": "limit 必须是正整数"})
-        limit = min(limit, max(1, config.MONITOR_HISTORY_SIZE))
+        limit = min(limit, max(1, self.cfg.monitor_history_size))
         items = self.registry.recent(limit)
         return JSONResponse(
             {"mode": self.topology.name, "count": len(items), "requests": items}
@@ -424,8 +431,7 @@ class Gateway:
         )
 
     # ---- 透传接口 -----------------------------------------------------------
-    @staticmethod
-    def _passthrough_headers(request: Request) -> dict[str, str]:
+    def _passthrough_headers(self, request: Request) -> dict[str, str]:
         hop_by_hop = {
             "host",
             "content-length",
@@ -443,7 +449,7 @@ class Gateway:
             for key, value in request.headers.items()
             if key.lower() not in hop_by_hop
         }
-        api_key = os.environ.get("OPENAI_API_KEY")
+        api_key = self.cfg.openai_api_key
         if api_key and "authorization" not in {k.lower() for k in headers}:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
@@ -568,7 +574,7 @@ class Gateway:
             logger.warning(
                 "%s rejected: backends not ready (%s)", api, self.topology.backend_readiness()
             )
-            metrics.observe_request(api, False, 503, 0.0)
+            self.metrics.observe_request(api, False, 503, 0.0)
             return JSONResponse(
                 status_code=503,
                 content=_error_payload(
@@ -577,19 +583,19 @@ class Gateway:
                     "backends_not_ready",
                 ),
             )
-        if config.MAX_INFLIGHT > 0 and self.active_requests >= config.MAX_INFLIGHT:
+        if self.cfg.max_inflight > 0 and self.active_requests >= self.cfg.max_inflight:
             logger.warning(
                 "%s rejected: inflight %d >= limit %d",
                 api,
                 self.active_requests,
-                config.MAX_INFLIGHT,
+                self.cfg.max_inflight,
             )
-            metrics.observe_request(api, False, 429, 0.0)
+            self.metrics.observe_request(api, False, 429, 0.0)
             return JSONResponse(
                 status_code=429,
                 headers={"Retry-After": "1"},
                 content=_error_payload(
-                    f"Proxy inflight limit ({config.MAX_INFLIGHT}) reached; retry shortly",
+                    f"Proxy inflight limit ({self.cfg.max_inflight}) reached; retry shortly",
                     "rate_limit_error",
                     "too_many_requests",
                 ),
@@ -598,11 +604,11 @@ class Gateway:
             req_body = await request.body()
         except ClientDisconnect:
             return Response(status_code=499)
-        if config.MAX_BODY_BYTES > 0 and len(req_body) > config.MAX_BODY_BYTES:
+        if self.cfg.max_body_bytes > 0 and len(req_body) > self.cfg.max_body_bytes:
             return JSONResponse(
                 status_code=413,
                 content=_error_payload(
-                    f"Request body exceeds {config.MAX_BODY_BYTES} bytes",
+                    f"Request body exceeds {self.cfg.max_body_bytes} bytes",
                     "invalid_request_error",
                     "body_too_large",
                 ),
@@ -630,8 +636,8 @@ class Gateway:
         request_id = next_req_id()
         self.active_requests += 1
         self.total_requests += 1
-        metrics.set_inflight(self.active_requests)
-        metrics.set_active_requests(self.topology.name, self.active_requests)
+        self.metrics.set_inflight(self.active_requests)
+        self.metrics.set_active_requests(self.topology.name, self.active_requests)
         request_start = time.time()
         client_ip = (
             (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
@@ -645,7 +651,11 @@ class Gateway:
             stream_flag,
             request_length,
         )
-        capture = _TokenCapture(request_id, req_data, stream_flag) if config.CAPTURE_TOKEN_IDS else None
+        capture = (
+            TokenCapture(request_id, req_data, stream_flag, cfg=self.cfg)
+            if self.cfg.capture_token_ids
+            else None
+        )
         ctx = RequestContext(
             request_id=request_id,
             api=api,
@@ -674,8 +684,8 @@ class Gateway:
             released = True
             ctx.phase = "completed"
             self.active_requests = max(0, self.active_requests - 1)
-            metrics.set_inflight(self.active_requests)
-            metrics.set_active_requests(self.topology.name, self.active_requests)
+            self.metrics.set_inflight(self.active_requests)
+            self.metrics.set_active_requests(self.topology.name, self.active_requests)
 
             def _finish_observability() -> None:
                 if capture is not None:
@@ -687,13 +697,14 @@ class Gateway:
                         time.time() - request_start,
                         stream_flag,
                     )
-                _maybe_record_repetition(
+                maybe_record_repetition(
                     request_id,
                     req_data,
                     ctx.generated_text,
                     ctx.completion_tokens,
                     ctx.retry_count,
                     ctx.reported_cached_tokens,
+                    cfg=self.cfg,
                 )
 
             # 抓取/结巴检测是同步 CPU+文件 IO，放线程里，别阻塞事件循环。
@@ -706,7 +717,7 @@ class Gateway:
 
             event = self.registry.complete(ctx)
             try:
-                metrics.observe_completion(
+                self.metrics.observe_completion(
                     self.topology.name,
                     ctx.prompt_tokens,
                     ctx.completion_tokens,
@@ -719,7 +730,7 @@ class Gateway:
             elapsed = time.time() - request_start
             ttft = ctx.ttft
             prefill_elapsed = ctx.prefill_elapsed
-            metrics.observe_request(
+            self.metrics.observe_request(
                 api, stream_flag, ctx.status_label, elapsed, ttft, prefill_elapsed
             )
             logger.info(
@@ -899,12 +910,12 @@ class Gateway:
                 ctx.reported_cached_tokens = cached
 
 
-def create_app(topology: Topology, cfg: config.GatewayConfig) -> FastAPI:
+def create_app(topology: Topology, cfg: GatewayConfig) -> FastAPI:
     return Gateway(topology, cfg).build_app()
 
 
-def main(topology: Topology, cfg: config.GatewayConfig) -> None:
-    setup_logging(cfg.log_level)
+def main(topology: Topology, cfg: GatewayConfig) -> None:
+    setup_logging(cfg.log_level, cfg.lb_proxy_log_file)
     # 关掉 uvicorn 的 access log：/healthcheck 每 5-15 秒一次会把日志刷满，
     # 真正的请求生命周期日志由 gateway logger 输出（req=... prefill=... ttft=...）。
     # graceful shutdown：滚动重启时给在途请求最多 30s 收尾。

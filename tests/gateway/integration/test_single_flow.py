@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 
-from gateway import config
 from tests.helpers.backends import RecordingPostClient
 from tests.helpers.gateway import make_cfg, make_single_gateway
 from tests.helpers.http import body_of, make_request
@@ -71,10 +70,11 @@ def test_single_not_ready_returns_unified_503():
 
 def test_single_capture_injects_and_strips_token_id_fields(monkeypatch, tmp_path):
     async def run():
-        monkeypatch.setattr(config, "CAPTURE_TOKEN_IDS", True)
-        monkeypatch.setattr(config, "CAPTURE_DIR", str(tmp_path))
-        monkeypatch.setattr(config, "REPETITION_WATCH", False)
-        gateway, topology = make_single_gateway()
+        gateway, topology = make_single_gateway(
+            capture_token_ids=True,
+            capture_dir=str(tmp_path),
+            repetition_watch=False,
+        )
         seen: list[dict] = []
 
         async def fake_single(api, req_data, request_id):

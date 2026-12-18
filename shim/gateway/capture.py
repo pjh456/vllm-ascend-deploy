@@ -12,10 +12,8 @@ import os
 import re
 import time
 from collections import deque
-from typing import AsyncIterator
-
-from . import config
-from .sse import dumps_bytes, loads, sanitize_sse_event, strip_debug_fields
+from .config import GatewayConfig
+from .sse import loads
 
 logger = logging.getLogger("gateway.capture")
 
@@ -48,9 +46,9 @@ _CAPTURE_SCRIPTS = (
 )
 
 
-def _capture_rotate(path: str) -> None:
+def _capture_rotate(path: str, max_bytes: int) -> None:
     try:
-        if os.path.getsize(path) < config.CAPTURE_MAX_BYTES:
+        if os.path.getsize(path) < max_bytes:
             return
     except OSError:
         return
@@ -67,15 +65,53 @@ def _capture_rotate(path: str) -> None:
         pass
 
 
-def _capture_write(name: str, record: dict) -> None:
-    try:
-        os.makedirs(config.CAPTURE_DIR, exist_ok=True)
-        path = os.path.join(config.CAPTURE_DIR, name)
-        _capture_rotate(path)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception:
-        logger.exception("token capture write failed")
+class CaptureWriter:
+    """把 capture/repetition 记录追加写入 JSONL，负责建目录、轮转与容错。"""
+
+    def __init__(self, cfg: GatewayConfig) -> None:
+        self.cfg = cfg
+
+    def write_jsonl(
+        self,
+        directory: str,
+        name: str,
+        record: dict,
+        *,
+        max_bytes: int | None = None,
+    ) -> str | None:
+        try:
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, name)
+            if max_bytes is not None:
+                _capture_rotate(path, max_bytes)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            return path
+        except Exception:
+            logger.exception("token capture write failed")
+            return None
+
+    def write_capture(self, record: dict, *, hits: bool = False) -> str | None:
+        name = "hits.jsonl" if hits else "requests.jsonl"
+        return self.write_jsonl(
+            self.cfg.capture_dir,
+            name,
+            record,
+            max_bytes=self.cfg.capture_max_bytes,
+        )
+
+    def write_repetition(self, record: dict) -> str | None:
+        return self.write_jsonl(self.cfg.repetition_dir, "events.jsonl", record)
+
+
+def _capture_write(name: str, record: dict, cfg: GatewayConfig | None = None) -> str | None:
+    """兼容旧调用：按配置写入 capture 目录。"""
+    return CaptureWriter(cfg or GatewayConfig()).write_jsonl(
+        (cfg or GatewayConfig()).capture_dir,
+        name,
+        record,
+        max_bytes=(cfg or GatewayConfig()).capture_max_bytes,
+    )
 
 
 def _capture_prompt_text(req_data: dict) -> str:
@@ -109,11 +145,17 @@ def _repetitive_spans(text: str, max_len: int = 6) -> list[tuple[int, int]]:
     return spans
 
 
-def _capture_flags(text: str, token_ids: list[int]) -> dict:
+def _capture_flags(
+    text: str,
+    token_ids: list[int],
+    *,
+    vocab_size: int = 248320,
+    scan_chars: int = 4000,
+) -> dict:
     flags: dict = {}
     if "\ufffd" in text:
         flags["replacement_char"] = text.count("\ufffd")
-    bad = [i for i in token_ids if i < 0 or i >= config.CAPTURE_VOCAB_SIZE]
+    bad = [i for i in token_ids if i < 0 or i >= vocab_size]
     if bad:
         flags["out_of_range_ids"] = bad[:20]
     runs: list[list[int]] = []
@@ -137,7 +179,7 @@ def _capture_flags(text: str, token_ids: list[int]) -> dict:
     if scripts:
         flags["other_scripts"] = scripts
     # 重复检测只扫尾部，避免长输出在高并发下阻塞事件循环。
-    scan_text = text[-config.REPETITION_SCAN_CHARS :]
+    scan_text = text[-scan_chars:]
     offset = len(text) - len(scan_text)
     spans = _repetitive_spans(scan_text)
     if len(spans) >= 2 or any(end - start >= 6 for start, end in spans):
@@ -147,10 +189,19 @@ def _capture_flags(text: str, token_ids: list[int]) -> dict:
     return flags
 
 
-class _TokenCapture:
+class TokenCapture:
     """Collect vLLM ``token_ids`` deltas for one request and dump them on finish."""
 
-    def __init__(self, request_id: str, req_data: dict, stream: bool) -> None:
+    def __init__(
+        self,
+        request_id: str,
+        req_data: dict,
+        stream: bool,
+        cfg: GatewayConfig | None = None,
+        writer: CaptureWriter | None = None,
+    ) -> None:
+        self.cfg = cfg or GatewayConfig()
+        self.writer = writer or CaptureWriter(self.cfg)
         self.request_id = request_id
         self.prompt_text = _capture_prompt_text(req_data)
         self.sampling = {
@@ -225,8 +276,8 @@ class _TokenCapture:
             self.prompt_ids = len(prompt_ids)
         for choice in obj.get("choices") or []:
             ids = choice.get("token_ids") or []
-            if ids and len(self.token_ids) < config.CAPTURE_MAX_TOKENS:
-                room = config.CAPTURE_MAX_TOKENS - len(self.token_ids)
+            if ids and len(self.token_ids) < self.cfg.capture_max_tokens:
+                room = self.cfg.capture_max_tokens - len(self.token_ids)
                 self.token_ids.extend(ids[:room])
             delta = choice.get("delta") or {}
             message = choice.get("message") or {}
@@ -238,10 +289,12 @@ class _TokenCapture:
                 or message.get("reasoning_content")
                 or ""
             )
-            if text and len(self.text) < config.CAPTURE_MAX_TEXT:
-                self.text += text[: config.CAPTURE_MAX_TEXT - len(self.text)]
-            if reasoning and len(self.reasoning) < config.CAPTURE_MAX_TEXT:
-                self.reasoning += reasoning[: config.CAPTURE_MAX_TEXT - len(self.reasoning)]
+            if text and len(self.text) < self.cfg.capture_max_text:
+                self.text += text[: self.cfg.capture_max_text - len(self.text)]
+            if reasoning and len(self.reasoning) < self.cfg.capture_max_text:
+                self.reasoning += reasoning[
+                    : self.cfg.capture_max_text - len(self.reasoning)
+                ]
             if ids or text or reasoning:
                 self.pieces.append({"ids": list(ids), "text": text, "reasoning": reasoning})
 
@@ -261,7 +314,12 @@ class _TokenCapture:
                 self.parse_errors += 1
         text = generated or self.text
         reasoning = self.reasoning
-        flags = _capture_flags(text + "\n" + reasoning, self.token_ids)
+        flags = _capture_flags(
+            text + "\n" + reasoning,
+            self.token_ids,
+            vocab_size=self.cfg.capture_vocab_size,
+            scan_chars=self.cfg.repetition_scan_chars,
+        )
         record = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "request_id": self.request_id,
@@ -287,9 +345,9 @@ class _TokenCapture:
             "n_token_ids": len(self.token_ids),
             "token_ids": self.token_ids,
             "text_chars": len(text),
-            "text": text[: config.CAPTURE_MAX_TEXT],
+            "text": text[: self.cfg.capture_max_text],
             "reasoning_chars": len(reasoning),
-            "reasoning": reasoning[: config.CAPTURE_MAX_TEXT],
+            "reasoning": reasoning[: self.cfg.capture_max_text],
             "pieces": list(self.pieces),
             "parse_errors": self.parse_errors,
             "events": self.events,
@@ -299,15 +357,15 @@ class _TokenCapture:
         for key, value in self.sampling.items():
             if value is not None:
                 record[key] = value
-        if config.CAPTURE_STORE_PROMPT:
+        if self.cfg.capture_store_prompt:
             record["prompt"] = self.prompt_text[:2_000_000]
-        _capture_write("requests.jsonl", record)
+        self.writer.write_capture(record)
         strong = any(
             key in flags
             for key in ("replacement_char", "out_of_range_ids", "other_scripts", "repetition_spans")
         )
         if strong:
-            _capture_write("hits.jsonl", record)
+            self.writer.write_capture(record, hits=True)
             logger.warning(
                 "req=%s token capture hit flags=%s ids=%d text=%d reasoning=%d -> %s/hits.jsonl",
                 self.request_id,
@@ -315,40 +373,8 @@ class _TokenCapture:
                 len(self.token_ids),
                 len(text),
                 len(reasoning),
-                config.CAPTURE_DIR,
+                self.cfg.capture_dir,
             )
-
-
-async def _sanitize_stream(
-    gen: AsyncIterator[bytes], capture: "_TokenCapture", stream_flag: bool
-) -> AsyncIterator[bytes]:
-    """Tap raw chunks for capture, then strip token-id fields before the client."""
-    if not stream_flag:
-        buf = b""
-        async for chunk in gen:
-            capture.feed(chunk)
-            buf += chunk
-        try:
-            obj = loads(buf.strip())
-        except Exception:
-            yield buf
-            return
-        strip_debug_fields(obj)
-        yield dumps_bytes(obj)
-        return
-
-    buf = b""
-    async for chunk in gen:
-        capture.feed(chunk)
-        buf += chunk.replace(b"\r\n", b"\n")
-        while True:
-            idx = buf.find(b"\n\n")
-            if idx < 0:
-                break
-            event, buf = buf[:idx], buf[idx + 2 :]
-            yield sanitize_sse_event(event)
-    if buf:
-        yield sanitize_sse_event(buf)
 
 
 def _maybe_record_repetition(
@@ -358,10 +384,14 @@ def _maybe_record_repetition(
     completion_tokens: int,
     retry_count: int,
     reported_cached: int,
+    cfg: GatewayConfig | None = None,
+    writer: CaptureWriter | None = None,
 ) -> None:
-    if not config.REPETITION_WATCH or len(generated) < 40:
+    cfg = cfg or GatewayConfig()
+    writer = writer or CaptureWriter(cfg)
+    if not cfg.repetition_watch or len(generated) < 40:
         return
-    scan = generated[-config.REPETITION_SCAN_CHARS :]
+    scan = generated[-cfg.repetition_scan_chars :]
     offset = len(generated) - len(scan)
     spans = [(s + offset, e + offset) for s, e in _repetitive_spans(scan)]
     # One duplicated multi-char unit can be legitimate; require two hits or a
@@ -395,13 +425,10 @@ def _maybe_record_repetition(
             "output_head": generated[:512],
             "output_tail": generated[-512:],
         }
-        if config.REPETITION_STORE_PROMPT:
+        if cfg.repetition_store_prompt:
             record["prompt"] = prompt_text
             record["output"] = generated[:8192]
-        os.makedirs(config.REPETITION_DIR, exist_ok=True)
-        path = os.path.join(config.REPETITION_DIR, "events.jsonl")
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        path = writer.write_repetition(record)
         logger.warning(
             "req=%s repetition detected: spans=%d retries=%d chars=%d -> %s",
             request_id,
@@ -419,3 +446,9 @@ def _maybe_record_repetition(
             logger.warning("repetition record req=%s %s", request_id, json.dumps(fallback, ensure_ascii=False))
         finally:
             logger.exception("repetition recorder failed for req=%s", request_id)
+
+
+# 兼容旧私有名；新代码请使用公开名。
+_TokenCapture = TokenCapture
+capture_flags = _capture_flags
+maybe_record_repetition = _maybe_record_repetition

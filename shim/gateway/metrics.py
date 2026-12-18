@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import logging
 
-from . import config
-
 logger = logging.getLogger("gateway.metrics")
 
 try:  # pragma: no cover - 部署镜像里有，本地/精简镜像可能没有
@@ -118,6 +116,72 @@ else:  # pragma: no cover
     CACHE_HIT_RATIO = _NoopMetric()
 
 
+class Metrics:
+    """绑定到单个 gateway 配置的指标门面（enabled=False 时为 no-op）。"""
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+
+    def observe_request(
+        self,
+        api: str,
+        stream: bool,
+        status: str | int,
+        elapsed: float | None = None,
+        ttft: float | None = None,
+        prefill: float | None = None,
+    ) -> None:
+        if not self.enabled:
+            return
+        REQUESTS.labels(api, "true" if stream else "false", str(status)).inc()
+        if elapsed is not None:
+            REQUEST_SECONDS.labels(api).observe(elapsed)
+        if ttft is not None and ttft >= 0:
+            TTFT_SECONDS.labels(api).observe(ttft)
+        if prefill is not None and prefill >= 0:
+            PREFILL_SECONDS.labels(api).observe(prefill)
+
+    def set_inflight(self, count: int) -> None:
+        if self.enabled:
+            INFLIGHT.set(count)
+
+    def set_backend_ready(self, backend: str, ready: bool) -> None:
+        if self.enabled:
+            BACKEND_READY.labels(backend).set(1 if ready else 0)
+
+    def render(self) -> tuple[bytes, str] | None:
+        if not self.enabled or not _AVAILABLE:
+            return None
+        try:
+            return generate_latest(), CONTENT_TYPE_LATEST
+        except Exception:  # pragma: no cover - 指标异常不能拖垮代理
+            logger.exception("failed to render metrics")
+            return None
+
+    def set_active_requests(self, mode: str, count: int) -> None:
+        if self.enabled:
+            ACTIVE_REQUESTS.labels(mode).set(count)
+
+    def observe_completion(
+        self,
+        mode: str,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        cached_tokens: int | None,
+        cache_hit_ratio: float | None,
+    ) -> None:
+        if not self.enabled:
+            return
+        if prompt_tokens:
+            PROMPT_TOKENS.labels(mode).inc(prompt_tokens)
+        if completion_tokens:
+            COMPLETION_TOKENS.labels(mode).inc(completion_tokens)
+        if cached_tokens:
+            CACHED_TOKENS.labels(mode).inc(cached_tokens)
+        if cache_hit_ratio is not None:
+            CACHE_HIT_RATIO.labels(mode).observe(cache_hit_ratio)
+
+
 def observe_request(
     api: str,
     stream: bool,
@@ -125,41 +189,26 @@ def observe_request(
     elapsed: float | None = None,
     ttft: float | None = None,
     prefill: float | None = None,
+    *,
+    enabled: bool = True,
 ) -> None:
-    if not config.METRICS_ENABLED:
-        return
-    REQUESTS.labels(api, "true" if stream else "false", str(status)).inc()
-    if elapsed is not None:
-        REQUEST_SECONDS.labels(api).observe(elapsed)
-    if ttft is not None and ttft >= 0:
-        TTFT_SECONDS.labels(api).observe(ttft)
-    if prefill is not None and prefill >= 0:
-        PREFILL_SECONDS.labels(api).observe(prefill)
+    Metrics(enabled).observe_request(api, stream, status, elapsed, ttft, prefill)
 
 
-def set_inflight(count: int) -> None:
-    if config.METRICS_ENABLED:
-        INFLIGHT.set(count)
+def set_inflight(count: int, *, enabled: bool = True) -> None:
+    Metrics(enabled).set_inflight(count)
 
 
-def set_backend_ready(backend: str, ready: bool) -> None:
-    if config.METRICS_ENABLED:
-        BACKEND_READY.labels(backend).set(1 if ready else 0)
+def set_backend_ready(backend: str, ready: bool, *, enabled: bool = True) -> None:
+    Metrics(enabled).set_backend_ready(backend, ready)
 
 
-def render() -> tuple[bytes, str] | None:
-    if not config.METRICS_ENABLED or not _AVAILABLE:
-        return None
-    try:
-        return generate_latest(), CONTENT_TYPE_LATEST
-    except Exception:  # pragma: no cover - 指标异常不能拖垮代理
-        logger.exception("failed to render metrics")
-        return None
+def render(*, enabled: bool = True) -> tuple[bytes, str] | None:
+    return Metrics(enabled).render()
 
 
-def set_active_requests(mode: str, count: int) -> None:
-    if config.METRICS_ENABLED:
-        ACTIVE_REQUESTS.labels(mode).set(count)
+def set_active_requests(mode: str, count: int, *, enabled: bool = True) -> None:
+    Metrics(enabled).set_active_requests(mode, count)
 
 
 def observe_completion(
@@ -168,14 +217,9 @@ def observe_completion(
     completion_tokens: int | None,
     cached_tokens: int | None,
     cache_hit_ratio: float | None,
+    *,
+    enabled: bool = True,
 ) -> None:
-    if not config.METRICS_ENABLED:
-        return
-    if prompt_tokens:
-        PROMPT_TOKENS.labels(mode).inc(prompt_tokens)
-    if completion_tokens:
-        COMPLETION_TOKENS.labels(mode).inc(completion_tokens)
-    if cached_tokens:
-        CACHED_TOKENS.labels(mode).inc(cached_tokens)
-    if cache_hit_ratio is not None:
-        CACHE_HIT_RATIO.labels(mode).observe(cache_hit_ratio)
+    Metrics(enabled).observe_completion(
+        mode, prompt_tokens, completion_tokens, cached_tokens, cache_hit_ratio
+    )

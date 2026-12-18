@@ -1,20 +1,19 @@
 """请求生命周期登记、完成事件与监控数据源。
 
-对外 HTTP/SSE 接口在 app.py；这里只负责内存状态与事件分发，不依赖 FastAPI。
+对外 HTTP/SSE 接口在 app/routes；这里只负责内存状态与事件分发，不依赖 FastAPI。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
 import socket
 import time
 import uuid
 from collections import deque
 from typing import Callable
 
-from . import config
+from .config import GatewayConfig
 from .contracts import RequestContext
 
 logger = logging.getLogger("gateway.monitor")
@@ -62,18 +61,25 @@ class RequestRegistry:
         self,
         mode: str,
         on_completed: Callable[[dict], None] | None = None,
+        cfg: GatewayConfig | None = None,
+        *,
+        instance_id: str | None = None,
     ) -> None:
         self.mode = mode
+        self.cfg = cfg or GatewayConfig()
         self.instance_id = (
-            os.getenv("PD_MONITOR_INSTANCE_ID")
-            or os.getenv("HOST_ID")
-            or os.getenv("COMPOSE_PROJECT_NAME")
+            instance_id
+            or self.cfg.monitor_instance_id
             or socket.gethostname()
         )
         self.on_completed = on_completed
         self.active: dict[str, RequestContext] = {}
-        self.history: deque[dict] = deque(maxlen=max(1, config.MONITOR_HISTORY_SIZE))
-        self.events: deque[dict] = deque(maxlen=max(1, config.MONITOR_EVENT_RING_SIZE))
+        self.history: deque[dict] = deque(
+            maxlen=max(1, self.cfg.monitor_history_size)
+        )
+        self.events: deque[dict] = deque(
+            maxlen=max(1, self.cfg.monitor_event_ring_size)
+        )
         self._subscribers: set[asyncio.Queue] = set()
         self._seq = 0
         self.subscriber_dropped = 0
@@ -240,7 +246,7 @@ class RequestRegistry:
     # ---- 事件订阅 -----------------------------------------------------------
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(
-            maxsize=max(1, config.MONITOR_SUBSCRIBER_QUEUE_SIZE)
+            maxsize=max(1, self.cfg.monitor_subscriber_queue_size)
         )
         self._subscribers.add(queue)
         return queue

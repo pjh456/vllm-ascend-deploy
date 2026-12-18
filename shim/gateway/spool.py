@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import config
+from .config import GatewayConfig
 
 logger = logging.getLogger("gateway.spool")
 
@@ -37,11 +37,17 @@ class SqliteSpool:
         max_events: int | None = None,
         max_bytes: int | None = None,
         ttl_s: float | None = None,
+        cfg: GatewayConfig | None = None,
     ) -> None:
         self.path = path
-        self.max_events = config.MONITOR_SPOOL_MAX_EVENTS if max_events is None else max_events
-        self.max_bytes = config.MONITOR_SPOOL_MAX_BYTES if max_bytes is None else max_bytes
-        self.ttl_s = config.MONITOR_SPOOL_TTL_S if ttl_s is None else ttl_s
+        self.cfg = cfg or GatewayConfig()
+        self.max_events = (
+            self.cfg.monitor_spool_max_events if max_events is None else max_events
+        )
+        self.max_bytes = (
+            self.cfg.monitor_spool_max_bytes if max_bytes is None else max_bytes
+        )
+        self.ttl_s = self.cfg.monitor_spool_ttl_s if ttl_s is None else ttl_s
         self._lock = threading.Lock()
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
@@ -245,9 +251,29 @@ class SqliteSpool:
 class SpoolWriter:
     """异步批量本地写入器：请求完成回调只做非阻塞 enqueue。"""
 
-    def __init__(self, spool: SqliteSpool) -> None:
+    def __init__(
+        self,
+        spool: SqliteSpool,
+        cfg: GatewayConfig | None = None,
+        *,
+        queue_size: int | None = None,
+        batch_size: int | None = None,
+        flush_interval_s: float | None = None,
+    ) -> None:
         self.spool = spool
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, config.MONITOR_QUEUE_SIZE))
+        self.cfg = cfg or GatewayConfig()
+        qsize = self.cfg.monitor_queue_size if queue_size is None else queue_size
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, qsize))
+        self.batch_size = max(
+            1,
+            self.cfg.monitor_batch_size if batch_size is None else batch_size,
+        )
+        self.flush_interval_s = max(
+            0.01,
+            self.cfg.monitor_flush_interval_s
+            if flush_interval_s is None
+            else flush_interval_s,
+        )
         self.dropped_total = 0
         self._task: asyncio.Task | None = None
         self._closing = False
@@ -267,8 +293,8 @@ class SpoolWriter:
             self._task = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
-        batch_size = max(1, config.MONITOR_BATCH_SIZE)
-        flush_interval = max(0.01, config.MONITOR_FLUSH_INTERVAL_S)
+        batch_size = self.batch_size
+        flush_interval = self.flush_interval_s
         loop = asyncio.get_running_loop()
         last_purge = time.time()
         while True:
@@ -316,8 +342,8 @@ class SpoolWriter:
                 self._task.cancel()
                 await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
+        # SqliteSpool 的所有权归调用方（Gateway lifespan）：这里只刷新并停止后台任务。
         await asyncio.to_thread(self.spool.purge)
-        await asyncio.to_thread(self.spool.close)
 
     def stats(self) -> dict:
         return {"queue_depth": self.queue.qsize(), "enqueue_dropped_total": self.dropped_total}
@@ -340,18 +366,30 @@ class BatchExporter:
         max_events_per_s: float | None = None,
         max_bytes_per_s: float | None = None,
         timeout_s: float | None = None,
+        cfg: GatewayConfig | None = None,
     ) -> None:
         self.spool = spool
         self.sink = sink
-        self.batch_size = max(1, batch_size or config.MONITOR_BATCH_SIZE)
-        self.interval_s = max(0.01, interval_s or config.MONITOR_FLUSH_INTERVAL_S)
+        self.cfg = cfg or GatewayConfig()
+        self.batch_size = max(
+            1, batch_size or self.cfg.monitor_batch_size
+        )
+        self.interval_s = max(
+            0.01, interval_s or self.cfg.monitor_flush_interval_s
+        )
         self.max_events_per_s = (
-            config.MONITOR_MAX_EVENTS_PER_S if max_events_per_s is None else max_events_per_s
+            self.cfg.monitor_max_events_per_s
+            if max_events_per_s is None
+            else max_events_per_s
         )
         self.max_bytes_per_s = (
-            config.MONITOR_MAX_BYTES_PER_S if max_bytes_per_s is None else max_bytes_per_s
+            self.cfg.monitor_max_bytes_per_s
+            if max_bytes_per_s is None
+            else max_bytes_per_s
         )
-        self.timeout_s = config.MONITOR_DB_TIMEOUT_S if timeout_s is None else timeout_s
+        self.timeout_s = (
+            self.cfg.monitor_db_timeout_s if timeout_s is None else timeout_s
+        )
         self._task: asyncio.Task | None = None
         self.events_sent = 0
         self.failures = 0
