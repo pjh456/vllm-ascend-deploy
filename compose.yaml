@@ -21,7 +21,7 @@ x-engine: &engine
     nofile: 1048576
   logging: *logging
   # static kernel 编译产物按 <cwd>/static_kernel_compile_outputs 落盘；
-  # 固定 cwd 并挂载缓存目录，避免每次 down/up 重编（见 README「关键约束」）。
+  # 固定 cwd 并挂载缓存目录，避免每次 down/up 重编（见 docs/operations.md「关键约束」）。
   working_dir: /workspace
   volumes:
     - ${STACK_DIR}:/opt/vllm:ro
@@ -46,7 +46,7 @@ x-engine: &engine
     - mmc-shm:/dev/shm
 
 services:
-  # ---- KV 元数据基础设施（仅 PD 模式）----
+  # ---- KV 元数据基础设施（kv-master 仅 PD；kv-meta PD/single）----
   kv-master:
     profiles: ["pd"]
     image: ${VLLM_IMAGE}
@@ -74,7 +74,7 @@ services:
       retries: 3
 
   kv-meta:
-    # MemCache MetaService：PD 模式和启用 KV 池的单实例模式都需要
+    # MemCache MetaService：PD 与 single 模式都会启动（single 显式依赖它，即使未启用 KV 池）
     profiles: ["pd", "single"]
     image: ${VLLM_IMAGE}
     network_mode: host
@@ -180,20 +180,39 @@ services:
       - ${CACHE_ROOT:-/data/cache}/pd-capture:/tmp/pd_capture
       - ${CACHE_ROOT:-/data/cache}/gateway-events:/tmp/gateway-events
     entrypoint: ["/bin/bash", "/opt/vllm/engine/root_init.sh"]
+    # router 不使用 env_file（避免引入与 router 无关的引擎/敏感变量）；
+    # 只显式透传 root_init、router_entry 与 gateway.config 读取的环境变量，
+    # 所有值均可用 hosts/<host>/.env 覆盖。新增环境变量时同步补这里，
+    # tests/config/unit/test_env_and_compose.py 会做静态契约检查。
     environment:
-      # router 没有 env_file，降权变量走 compose 插值（hosts/<h>/.env）。
+      # 降权与实例标识（hosts/<h>/.env 经 compose 插值）
       HOST_ID: ${HOST_ID}
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
       ENGINE_UID: ${ENGINE_UID:-1500}
       ENGINE_GID: ${ENGINE_GID:-1000}
-      LB_PROXY_LOG_FILE: /tmp/pd_proxy.log
       # 拓扑选择与后端地址：由 gateway 在启动时按当前模式读取。
       STACK_MODE: ${STACK_MODE:-pd}
+      ROUTER_MODE: ${ROUTER_MODE:-}
       ROUTER_IMPL: ${ROUTER_IMPL:-pd}
       BIND_IP: ${BIND_IP}
+      GATEWAY_HOST: ${GATEWAY_HOST:-}
       ROUTER_PORT: ${ROUTER_PORT}
       P_PORT: ${P_PORT:-}
       D_PORT: ${D_PORT:-}
       S_PORT: ${S_PORT:-}
+      # 网关请求编排、重试、限流、鉴权与日志
+      PD_MAX_RECOMPUTE_RETRIES: ${PD_MAX_RECOMPUTE_RETRIES:-3}
+      PD_MAX_INFLIGHT: ${PD_MAX_INFLIGHT:-0}
+      PD_PREFILL_TIMEOUT_S: ${PD_PREFILL_TIMEOUT_S:-1800.0}
+      PD_CONNECT_TIMEOUT_S: ${PD_CONNECT_TIMEOUT_S:-10.0}
+      PD_WRITE_TIMEOUT_S: ${PD_WRITE_TIMEOUT_S:-60.0}
+      PD_MAX_BODY_BYTES: ${PD_MAX_BODY_BYTES:-67108864}
+      PD_RESET_TOKEN: ${PD_RESET_TOKEN:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      PD_METRICS: ${PD_METRICS:-1}
+      PD_BACKEND_CHECK_TIMEOUT_S: ${PD_BACKEND_CHECK_TIMEOUT_S:-5.0}
+      PD_BACKEND_FAILURES_BEFORE_DOWN: ${PD_BACKEND_FAILURES_BEFORE_DOWN:-2}
+      LB_PROXY_LOG_FILE: ${LB_PROXY_LOG_FILE:-/tmp/pd_proxy.log}
       # 监控接口与本地事件缓存（详见 docs/logging.md）。
       PD_MONITOR: ${PD_MONITOR:-1}
       PD_MONITOR_INSTANCE_ID: ${PD_MONITOR_INSTANCE_ID:-}
@@ -211,10 +230,21 @@ services:
       PD_MONITOR_MAX_EVENTS_PER_S: ${PD_MONITOR_MAX_EVENTS_PER_S:-0}
       PD_MONITOR_MAX_BYTES_PER_S: ${PD_MONITOR_MAX_BYTES_PER_S:-0}
       PD_MONITOR_DB_TIMEOUT_S: ${PD_MONITOR_DB_TIMEOUT_S:-2.0}
-      # 调试：逐请求记录输出 token id，抓“首次出现”的坏 token；默认关闭。
+      # 调试：token capture 与重复输出现场记录（默认 capture 关闭、repetition 开启）。
       PD_CAPTURE_TOKEN_IDS: ${PD_CAPTURE_TOKEN_IDS:-0}
-      PD_CAPTURE_DIR: /tmp/pd_capture
+      PD_CAPTURE_DIR: ${PD_CAPTURE_DIR:-/tmp/pd_capture}
       PD_CAPTURE_STORE_PROMPT: ${PD_CAPTURE_STORE_PROMPT:-0}
+      PD_CAPTURE_MAX_TEXT: ${PD_CAPTURE_MAX_TEXT:-200000}
+      PD_CAPTURE_MAX_BYTES: ${PD_CAPTURE_MAX_BYTES:-256m}
+      PD_CAPTURE_VOCAB_SIZE: ${PD_CAPTURE_VOCAB_SIZE:-248320}
+      PD_CAPTURE_MAX_TOKENS: ${PD_CAPTURE_MAX_TOKENS:-200000}
+      PD_REPETITION_WATCH: ${PD_REPETITION_WATCH:-1}
+      PD_REPETITION_DIR: ${PD_REPETITION_DIR:-/tmp/pd_repetition}
+      PD_REPETITION_STORE_PROMPT: ${PD_REPETITION_STORE_PROMPT:-0}
+      PD_REPETITION_SCAN_CHARS: ${PD_REPETITION_SCAN_CHARS:-4000}
+      # PD 启动日志 tail 路径
+      QWEN36_PREFILL_LOG: ${QWEN36_PREFILL_LOG:-/tmp/qwen36_pd_prefill.log}
+      QWEN36_DECODE_LOG: ${QWEN36_DECODE_LOG:-/tmp/qwen36_pd_decode.log}
     command:
       - python3
       - /opt/vllm/shim/router_entry.py

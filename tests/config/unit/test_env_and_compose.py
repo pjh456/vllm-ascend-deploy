@@ -75,14 +75,29 @@ def test_compose_static_contract():
     assert "/dev/hugepages:/dev/hugepages:rw" in text
     assert "network_mode: host" in text
 
-    # router 的环境变量名必须被 gateway config 或 router_entry 识别
-    router_block = text[text.index("  router:") :]
-    env_names = set(re.findall(r"^\s{6}([A-Z][A-Z0-9_]+):", router_block, re.M))
-    assert {"STACK_MODE", "ROUTER_IMPL", "BIND_IP", "ROUTER_PORT", "PD_MONITOR", "PD_MONITOR_SPOOL_DIR", "PD_CAPTURE_TOKEN_IDS"} <= env_names
+    # router 不使用 env_file，避免把引擎/敏感变量整体带进容器。
+    router_start = text.index("  router:")
+    router_end = text.find("\nvolumes:", router_start)
+    router_block = text[router_start:] if router_end < 0 else text[router_start:router_end]
+    assert "env_file:" not in router_block
+
+    # router 的环境变量名必须覆盖 root_init / router_entry / gateway.config
+    # 实际读取的全部环境变量，并拦截无关变量的误入。
+    env_names = set(re.findall(r"^      ([A-Z][A-Z0-9_]+):", router_block, re.M))
     config_src = (REPO_ROOT / "shim" / "gateway" / "config.py").read_text(encoding="utf-8")
-    for name in sorted(env_names):
-        if name.startswith("PD_"):
-            assert name in config_src, f"{name} not read by gateway config"
+    config_env_names = set(re.findall(r'_get\(\s*env,\s*"([A-Z0-9_]+)"', config_src))
     router_src = (REPO_ROOT / "shim" / "router_entry.py").read_text(encoding="utf-8")
-    for name in ("STACK_MODE", "ROUTER_IMPL", "BIND_IP", "ROUTER_PORT", "P_PORT", "D_PORT", "S_PORT"):
-        assert name in router_src
+    router_env_names = set(
+        re.findall(r'_(?:env|env_int)\(\s*"([A-Z0-9_]+)"', router_src)
+    )
+    required = config_env_names | router_env_names | {"ENGINE_UID", "ENGINE_GID"}
+    assert {"PD_MAX_INFLIGHT", "PD_RESET_TOKEN", "PD_REPETITION_WATCH", "PD_CAPTURE_MAX_BYTES", "PD_PREFILL_TIMEOUT_S"} <= config_env_names
+    assert {"ROUTER_MODE", "STACK_MODE", "GATEWAY_HOST", "ROUTER_IMPL", "ROUTER_PORT", "P_PORT", "D_PORT", "S_PORT"} <= router_env_names
+    assert required <= env_names, f"router.environment missing: {sorted(required - env_names)}"
+    assert env_names <= required, f"unrelated vars in router.environment: {sorted(env_names - required)}"
+
+    # 每个透传项都从 hosts/<host>/.env 插值（带默认值），不能写死丢失可配置性。
+    for name in sorted(env_names):
+        match = re.search(rf"^      {name}:\s*(.+)$", router_block, re.M)
+        assert match, name
+        assert "${" in match.group(1), f"{name} must interpolate host env"
