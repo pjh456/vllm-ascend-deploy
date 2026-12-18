@@ -28,6 +28,7 @@ from .contracts import (
     next_req_id,
 )
 from .monitor import RequestRegistry
+from .spool import SqliteSpool, SpoolWriter
 from .sse import (
     OutputEvent,
     aclose_quietly,
@@ -108,7 +109,14 @@ class Gateway:
         self.cfg = cfg
         self.active_requests = 0
         self.total_requests = 0
-        self.registry = RequestRegistry(topology.name)
+        self.registry = RequestRegistry(topology.name, on_completed=self._on_completed_event)
+        self._spool: SqliteSpool | None = None
+        self._spool_writer: SpoolWriter | None = None
+
+    def _on_completed_event(self, event: dict) -> None:
+        writer = self._spool_writer
+        if writer is not None and not writer.enqueue(event):
+            self.registry.sink_dropped += 1
 
     # ---- 生命周期 -----------------------------------------------------------
     def build_app(self) -> FastAPI:
@@ -119,12 +127,24 @@ class Gateway:
             for role in self.topology.backend_readiness():
                 metrics.set_backend_ready(role, False)
             await self.topology.start()
+            if config.MONITOR_SPOOL_DIR:
+                spool_path = os.path.join(config.MONITOR_SPOOL_DIR, "spool.db")
+                spool = SqliteSpool(spool_path)
+                writer = SpoolWriter(spool)
+                writer.start()
+                self._spool = spool
+                self._spool_writer = writer
+                logger.info("monitor spool enabled: %s", spool_path)
             logger.info(
                 "gateway up; mode=%s active_requests=%d", self.topology.name, self.active_requests
             )
             try:
                 yield
             finally:
+                if self._spool_writer is not None:
+                    await self._spool_writer.stop()
+                    self._spool_writer = None
+                    self._spool = None
                 await self.topology.close()
 
         app = FastAPI(lifespan=lifespan)
@@ -281,6 +301,10 @@ class Gateway:
             "registry": self.registry.stats(),
             "backends": self.topology.backend_readiness(),
         }
+        if self._spool is not None:
+            payload["spool"] = self._spool.stats()
+            if self._spool_writer is not None:
+                payload["spool"].update(self._spool_writer.stats())
         return JSONResponse(payload)
 
     def handle_monitor_requests(self, request: Request) -> Response:

@@ -57,7 +57,7 @@ fix_cache_root() {
   chmod g+rwx "$root"
   local d top name
   for name in triton vllm torch_extensions static-kernel vllm-logs \
-              vllm-ascend vllm-profiles pd-capture tiktoken; do
+              vllm-ascend vllm-profiles pd-capture tiktoken gateway-events; do
     d="${root}/${name}"
     [[ -d "$d" ]] || continue
     top="$(stat -c '%u:%g' "$d")"
@@ -103,11 +103,13 @@ if [[ "$(id -u)" == "0" ]]; then
   fi
   # router 的 PD capture 目录（宿主机 /data/cache/pd-capture 绑定）；单独启动
   # router 时也要保证 uid 1500 可写、组可清理。
-  if [[ -d /tmp/pd_capture ]] && is_mountpoint /tmp/pd_capture; then
-    chown -R "${ENGINE_UID}:${ENGINE_GID}" /tmp/pd_capture
-    chmod -R g+rwX /tmp/pd_capture
-    chmod 0775 /tmp/pd_capture
-  fi
+  for d in /tmp/pd_capture /tmp/gateway-events; do
+    if [[ -d "$d" ]] && is_mountpoint "$d"; then
+      chown -R "${ENGINE_UID}:${ENGINE_GID}" "$d"
+      chmod -R g+rwX "$d"
+      chmod 0775 "$d"
+    fi
+  done
 
   # 只 chown 目录（-xdev 不跨 bind mount），避免 overlayfs 对 /root 2.1G、
   # /vllm-workspace 2.4G 文件做 copy-up 导致容器启动数分钟。
