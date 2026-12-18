@@ -250,9 +250,14 @@ services:
       - /opt/vllm/shim/router_entry.py
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://${BIND_IP}:${ROUTER_PORT}/healthcheck >/dev/null || exit 1"]
-      interval: 10s
+      interval: ${HEALTH_INTERVAL:-15s}
+      start_interval: ${HEALTH_START_INTERVAL:-10s}
       timeout: 3s
       retries: 3
+      # /healthcheck returns 503 until all backends are ready; keep the
+      # container in healthcheck start_period instead of marking it unhealthy
+      # while engines are loading so `docker compose up --wait` keeps waiting.
+      start_period: ${HEALTH_MAX_WAIT:-30m}
 
 volumes:
   mmc-shm:
