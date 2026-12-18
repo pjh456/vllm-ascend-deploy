@@ -365,4 +365,4 @@ PD_REPETITION_STORE_PROMPT=0
 PD_REPETITION_SCAN_CHARS=4000
 ```
 
-当前 compose 的 `router.environment` 已显式透传 `PD_MONITOR*`、`PD_CAPTURE_TOKEN_IDS`、`PD_CAPTURE_DIR=/tmp/pd_capture`、`PD_CAPTURE_STORE_PROMPT`；其余 `PD_CAPTURE_*` / `PD_REPETITION_*` 若需从 `hosts/<host>/.env` 生效，需在 `compose.yaml` 的 `router.environment` 中补充（详见 [配置参考](configuration.md)）。
+compose 的 `router.environment` 已显式透传 `PD_MONITOR*`、`PD_CAPTURE_*`（`PD_CAPTURE_DIR` 默认 `/tmp/pd_capture`）与 `PD_REPETITION_*` 等全部 gateway 环境变量，可直接在 `hosts/<host>/.env` 中覆盖（详见 [配置参考](configuration.md)）；修改后需重建 router 生效。`PD_REPETITION_DIR` 默认 `/tmp/pd_repetition` 位于容器可写层，若需宿主持久化请自行添加挂载；`PD_CAPTURE_DIR` 改到其他目录时也需同步调整 compose 的 `pd-capture` 挂载。

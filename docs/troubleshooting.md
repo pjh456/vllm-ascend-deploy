@@ -12,7 +12,7 @@
 | 容器启动报 `NetCommGetSelfHome` / HCCL `ra init failed,return[19] ...` / `hcclGetRootInfo ... error code is 19` | `ENGINE_UID` 在容器内缺少 passwd/group 条目：确认使用当前 `engine/root_init.sh`，且 `ENGINE_UID` 未被其他账号占用、`ENGINE_GID` 为宿主机 `HwHiAiUser` gid |
 | 报 `Failed to open file:/etc/hccn.conf` / AdxlEngine `status: 503900` | 宿主机 `/etc/hccn.conf` 缺失或权限不可读；compose 会只读挂到 `/etc/hccn.conf.host`，由 `root_init.sh` 复制为容器内 0644 `/etc/hccn.conf`，确认挂载与 `root_init.sh` 正常执行 |
 | 模型加载报 `FileNotFoundError` / `Permission denied` | 引擎以 `vllm` 账号运行；`make check` 会补 `hosts/<host>/`、`env/`、`engine/`、`shim/` 与模型目录读权限并拒绝符号链接逃逸，按 check 提示修复 |
-| 修改 `PD_MAX_INFLIGHT` / `PD_RESET_TOKEN` / `PD_REPETITION_*` 等后不生效 | router 未使用 `env_file`，这些变量需在 `compose.yaml` 的 `router.environment` 中显式透传；当前已透传项见 [配置参考](configuration.md)「Router / Gateway 运行参数」 |
+| 修改 `PD_MAX_INFLIGHT` / `PD_RESET_TOKEN` / `PD_REPETITION_*` 等后不生效 | 确认修改的是 `hosts/<host>/.env` 且已重建 router（`make router HOST=<host>` 或 `make up-service HOST=<host> SERVICE=router`；`make restart-service` 不会重新读取配置）；这些参数均由 `router.environment` 透传，检查变量名拼写与 [配置参考](configuration.md)「Router / Gateway 运行参数」 |
 | 单实例启动后内存大幅上涨 | Engram/PLE 处于 CPU offload，该 w4a8 checkpoint 的 BF16 表约 95.4 GiB，宿主内存至少 128 GB；使用 `free -h` 确认未触发 OOM |
 | 单实例报 `SPEC_METHOD=dflash 需要 DRAFT` | 使用模型自带 MTP 时改为 `SPEC_METHOD=qwen3_5_mtp`，并将 `DRAFT` 置空 |
 | 单实例 KV 池未生效 | 确认 `S_KV_TRANSFER_CONFIG` 非空、`kv-meta` 健康、`mmc-local.conf` 的 `world_size` ≥ TP |

@@ -12,7 +12,7 @@
 | `hosts/<host>/runtime.env` | 加速器/镜像相关变量（`HCCL_*`、`ASCEND_*`、`PYTORCH_NPU_ALLOC_CONF`）、额外 pip 包与源码分支固定配置 | 否 |
 | `hosts/<host>/.env` | IP、网卡、端口、模型路径、引擎参数、KV 连接器、router/gateway 参数 | 否 |
 
-Makefile 的 compose 调用还会先加载 `versions.env`，再加载 `hosts/<host>/.env` 做变量插值，因此 `hosts/<host>/.env` 中的 `VLLM_IMAGE` 可覆盖全局版本。router 容器不使用 `env_file`，而是由 `compose.yaml` 的 `router.environment` 显式把需要的变量从 `hosts/<host>/.env` 传入（见下文「Router / Gateway 运行参数」）。
+Makefile 的 compose 调用还会先加载 `versions.env`，再加载 `hosts/<host>/.env` 做变量插值，因此 `hosts/<host>/.env` 中的 `VLLM_IMAGE` 可覆盖全局版本。router 容器不使用 `env_file`，而是由 `compose.yaml` 的 `router.environment` 显式把 `root_init`、`router_entry` 与 `gateway.config` 读取的全部变量从 `hosts/<host>/.env` 传入（见下文「Router / Gateway 运行参数」）。
 
 `HCCL_IF_IP`、`GLOO_SOCKET_IFNAME`、`TP_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME` 由 `BIND_IP` 与 `NIC` 在 `engine/common.sh` 中派生，无需重复配置；纯参数/网格函数位于 `engine/lib.sh`（可在干净环境单独 source 测试）。
 
@@ -47,7 +47,7 @@ Makefile 的 compose 调用还会先加载 `versions.env`，再加载 `hosts/<ho
   - `FULL_DECODE_ONLY`：decode 使用请求数网格 `1..MAX_NUM_SEQS`，并显式写入空的 `prefill_cudagraph_capture_token_sizes`。
   - `FULL` / `FULL_AND_PIECEWISE`：同时生成 prefill token 网格与 decode 请求数网格。
   - `PIECEWISE` / `NONE`：按 token 网格生成 `prefill_cudagraph_capture_token_sizes`（`NONE` 时引擎不建图，等价 eager）。
-  - 注：当前 `engine/single.sh` 未向 `compilation_config` 传入第四参数，`S_PREFILL_CAPTURE_TOKENS` 暂不生效（单实例模板默认 `FULL_DECODE_ONLY`；需启用 token 图时待确认/修复脚本）。
+  - 单实例同样支持 `S_PREFILL_CAPTURE_TOKENS`（`engine/single.sh` 会把 `effective S PREFILL_CAPTURE_TOKENS` 传给 `compilation_config`），`S_*` 对 `COMMON_*` 的覆盖规则与 `P_*` 一致。
 - 单实例模式下 `S_*` 覆盖 `COMMON_*`，例如 `S_MAX_NUM_SEQS` 覆盖 `COMMON_MAX_NUM_SEQS`；`S_PORT` 只决定单实例引擎内部端口，对外入口始终是 `ROUTER_PORT`。
 - `ROUTER_IMPL` 仅 PD 模式生效（`pd` 或 `layerwise`）；single 模式固定使用一跳单实例拓扑。
 
@@ -192,4 +192,4 @@ PD 模式建议使用 `MooncakeConnectorV2`（`kv-p.json` / `kv-d.json` 的第�
 
 监控接口、capture 与重复检测相关变量（`PD_MONITOR*`、`PD_CAPTURE_*`、`PD_REPETITION_*`）的默认值、格式与语义统一记录在 [日志与监控](logging.md)「配置项汇总」；其中 `PD_MONITOR_SPOOL_TTL` 支持纯秒数或 `s/m/h/d` 后缀（如 `24h`）。启动日志 tail 的 P/D 日志路径可用 `QWEN36_PREFILL_LOG` / `QWEN36_DECODE_LOG` 覆盖（默认 `/tmp/qwen36_pd_prefill.log` / `/tmp/qwen36_pd_decode.log`）。
 
-注意：compose 的 `router.environment` 当前显式透传 `STACK_MODE`、`ROUTER_IMPL`、`BIND_IP`、各端口、`PD_MONITOR*`、`PD_CAPTURE_TOKEN_IDS`/`PD_CAPTURE_DIR`/`PD_CAPTURE_STORE_PROMPT` 与 `LB_PROXY_LOG_FILE`。由于 router 不使用 `env_file`，若要通过 `hosts/<host>/.env` 设置上表中未列在 `router.environment` 的变量（例如 `PD_MAX_INFLIGHT`、`PD_RESET_TOKEN`、`PD_REPETITION_*`、`PD_CAPTURE_MAX_*` 或 `PD_PREFILL_TIMEOUT_S`），需在 `compose.yaml` 的 `router.environment` 中显式补充对应行；直接运行 `shim/router_entry.py` 时则直接读取进程环境变量。
+注意：compose 的 `router.environment` 显式透传 `root_init`、`router_entry` 与 `gateway.config` 读取的全部环境变量，包括 `HOST_ID`、`COMPOSE_PROJECT_NAME`、`STACK_MODE`、`ROUTER_MODE`、`ROUTER_IMPL`、`BIND_IP`、`GATEWAY_HOST`、各端口、`PD_MAX_*`、`PD_RESET_TOKEN`、`OPENAI_API_KEY`、`PD_METRICS`、`PD_BACKEND_*`、`LB_PROXY_LOG_FILE`、`PD_MONITOR*`、`PD_CAPTURE_*`、`PD_REPETITION_*`、`QWEN36_*` 与降权账号变量；每项都可用 `hosts/<host>/.env` 覆盖，默认值与 `GatewayConfig` 一致。router 不使用 `env_file`，避免把引擎/无关变量带入容器；新增 gateway 环境变量时需同步更新 `compose.yaml` 的 `router.environment`（`tests/config/unit/test_env_and_compose.py` 有静态契约检查）。修改 `hosts/<host>/.env` 中的 gateway 参数后需重建 router（`make router HOST=<host>` 或 `make up-service HOST=<host> SERVICE=router`；`make restart-service` 不会重新读取配置）。
