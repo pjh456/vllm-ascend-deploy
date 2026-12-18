@@ -6,7 +6,7 @@ STACK_DIR := $(CURDIR)
 
 # 部署模式从 hosts/<host>/.env 的 STACK_MODE 读取；命令行 MODE=... 可覆盖。
 #   pd     : Prefill / Decode 分离（默认）
-#   single : 单实例聚合，直接暴露 OpenAI API
+#   single : 单实例聚合，经 router 统一暴露 OpenAI API
 MODE ?= $(shell sed -n 's/^STACK_MODE=\([^ #]*\).*/\1/p' hosts/$(HOST)/.env 2>/dev/null | tail -n1)
 MODE := $(if $(strip $(MODE)),$(strip $(MODE)),pd)
 

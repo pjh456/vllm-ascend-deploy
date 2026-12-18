@@ -16,7 +16,7 @@ PLACEHOLDER = re.compile(r"__[A-Z0-9_]+__")
 JSON_FILES = ("kv-p.json", "kv-d.json", "p-additional.json", "d-additional.json", "mooncake.json")
 PORT_KEYS = ("P_PORT", "D_PORT", "ROUTER_PORT", "METRICS_PORT")
 PD_ONLY_KEYS = {
-    "P_PORT", "D_PORT", "ROUTER_PORT",
+    "P_PORT", "D_PORT",
     "KV_CONNECTOR", "KV_BOOTSTRAP_PORT",
     "ROUTER_PREFILL_POLICY", "ROUTER_DECODE_POLICY",
 }
@@ -735,9 +735,12 @@ def main() -> int:
         errors.append("宿主机缺少 /etc/hccn.conf（驱动网络配置），Mooncake HIXL 初始化会失败")
     probe_compile_cache(real, rt, errors)
 
-    port_keys = ("S_PORT",) if mode == "single" else PORT_KEYS
+    port_keys = ("S_PORT", "ROUTER_PORT", "METRICS_PORT") if mode == "single" else PORT_KEYS
     ports = {k: real.get(k, "") for k in port_keys}
-    if len(set(ports.values())) != len(ports):
+    if any(not v for v in ports.values()):
+        missing_ports = [k for k, v in ports.items() if not v]
+        errors.append(f"端口未设置: {', '.join(missing_ports)}")
+    elif len(set(ports.values())) != len(ports):
         errors.append(f"端口重复: {ports}")
 
     model_root = real.get("MODEL_ROOT", "")
@@ -807,13 +810,13 @@ def main() -> int:
         except (KeyError, TypeError, ValueError) as exc:
             errors.append(f"kv-p.json 结构异常: {exc}")
 
-    # proxy 实现与 KV 传输入口必须配套：
+    # proxy 实现与 KV 传输入口必须配套（仅 PD 模式；single 固定走一跳拓扑）：
     #   - Mooncake V2 layerwise push 需要 D-first proxy；
     #   - AscendStore 的共享 layerwise buffer 需要 push 提供 slot-release fence。
     router_impl = (real.get("ROUTER_IMPL") or "pd").strip().lower()
-    if router_impl not in ("pd", "layerwise"):
+    if mode == "pd" and router_impl not in ("pd", "layerwise"):
         errors.append(f"ROUTER_IMPL 只能是 pd 或 layerwise: {router_impl}")
-    elif mode == "pd":
+    if mode == "pd" and router_impl in ("pd", "layerwise"):
         push: dict[str, bool] = {}
         store_layerwise: dict[str, bool] = {}
         for role, name in (("P", "kv-p.json"), ("D", "kv-d.json")):

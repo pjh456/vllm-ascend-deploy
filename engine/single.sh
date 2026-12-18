@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 单实例（聚合）模式：prefill 与 decode 在同一个 vLLM 进程内，直接暴露 OpenAI API。
+# 单实例（聚合）模式：prefill 与 decode 在同一个 vLLM 进程内，监听内部 S_PORT，
+# 对外由 router 统一暴露 OpenAI API。
 # 参数生成规则与 prefill/decode 相同，只是前缀为 S_（见 build_args.sh）。
 set -euo pipefail
 source "$(dirname "$0")/common.sh"

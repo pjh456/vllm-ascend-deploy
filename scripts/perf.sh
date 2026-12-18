@@ -28,12 +28,14 @@ MODE=${MODE:-pd}
 PROJECT=$(getenv COMPOSE_PROJECT_NAME)
 [[ -n "$PROJECT" ]] || PROJECT="vllm-$(echo "$HOST" | tr . -)"
 
+# 诊断脚本直连引擎内部端口（/health、/metrics、/start_profile 属于引擎诊断面；
+# 对外客户端入口是 router 的 ROUTER_PORT）。
 case "$MODE" in
   single) SERVICE=single;          PORT=$(getenv S_PORT) ;;
   pd)     SERVICE=${SERVICE:-decode}; PORT=$(getenv D_PORT) ;;
   *)      echo "未知 STACK_MODE=$MODE" >&2; exit 1 ;;
 esac
-PORT=${PORT:-8080}
+PORT=${PORT:-8300}
 MODEL_NAME=$(getenv COMMON_SERVED_NAME)
 [[ -n "$MODEL_NAME" ]] || MODEL_NAME=$(getenv SERVED_NAME)
 [[ -n "$MODEL_NAME" ]] || { echo "缺少 COMMON_SERVED_NAME" >&2; exit 1; }

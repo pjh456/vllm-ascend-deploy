@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Router 入口：按 ROUTER_IMPL 选择 gateway PD 拓扑或 layerwise proxy。"""
+"""Router 入口：按部署模式选择 gateway 拓扑。
+
+  STACK_MODE=single         单实例拓扑：一跳直达 single 后端
+  STACK_MODE=pd（默认）      PD 拓扑（ROUTER_IMPL=pd）：P-first 两跳
+  STACK_MODE=pd + layerwise  官方 D-first layerwise proxy（独立进程，暂未收进 gateway）
+
+gateway 的对外接口契约（/v1/completions、/v1/chat/completions、/v1/models、
+/health、/healthcheck、/metrics、/reset_prefix_cache 及显式白名单透传接口）
+在两种拓扑下保持一致。
+"""
 from __future__ import annotations
 
 import argparse
@@ -31,14 +40,18 @@ def _env_int(name: str, default: int) -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    default_mode = (_env("ROUTER_MODE") or _env("STACK_MODE") or "pd").lower()
     default_bind = _env("BIND_IP", "0.0.0.0")
     parser = argparse.ArgumentParser(description="vLLM deployment gateway")
+    parser.add_argument("--mode", default=default_mode, choices=["pd", "single"])
     parser.add_argument("--host", default=_env("GATEWAY_HOST") or default_bind)
     parser.add_argument("--port", type=int, default=_env_int("ROUTER_PORT", 8080))
     parser.add_argument("--prefiller-host", default=default_bind)
     parser.add_argument("--prefiller-port", type=int, default=_env_int("P_PORT", 8100))
     parser.add_argument("--decoder-host", default=default_bind)
     parser.add_argument("--decoder-port", type=int, default=_env_int("D_PORT", 8200))
+    parser.add_argument("--single-host", default=default_bind)
+    parser.add_argument("--single-port", type=int, default=_env_int("S_PORT", 8300))
     parser.add_argument("--max-retries", type=int, default=3)
     parser.add_argument("--retry-delay", type=float, default=0.001)
     parser.add_argument("--prefill-retry-delay", type=float, default=0.001)
@@ -53,6 +66,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    mode = args.mode.strip().lower()
+
     from gateway import app as gateway_app
     from gateway.config import GatewayConfig
 
@@ -65,6 +80,17 @@ def main() -> None:
         backend_check_interval=args.backend_check_interval,
         log_level=args.log_level,
     )
+
+    if mode == "single":
+        from gateway.topologies.single import SingleTopology
+
+        topology = SingleTopology(cfg, args.single_host, args.single_port)
+        gateway_app.main(topology, cfg)
+        return
+
+    if mode != "pd":
+        sys.exit(f"STACK_MODE 只能是 pd 或 single: {mode!r}")
+
     impl = _env("ROUTER_IMPL", "pd").lower()
     if impl in LAYERWISE_ALIASES:
         argv = [
