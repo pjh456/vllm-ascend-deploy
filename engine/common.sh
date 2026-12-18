@@ -5,6 +5,8 @@
 #   hosts/<host>/runtime.env（加速器/镜像相关）
 #   hosts/<host>/.env（主机与引擎参数）
 set -euo pipefail
+# shellcheck source=engine/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 : "${HOST_ID:?HOST_ID 未设置}"
 : "${BIND_IP:?BIND_IP 未设置}"
@@ -27,59 +29,6 @@ CONF_DIR="${CONF_DIR:-/opt/vllm/hosts/${HOST_ID}}"
 export MOONCAKE_CONFIG_PATH="${CONF_DIR}/mooncake.json"
 export MMC_META_CONFIG_PATH="${CONF_DIR}/mmc-meta.conf"
 export MMC_LOCAL_CONFIG_PATH="${CONF_DIR}/mmc-local.conf"
-
-# 把镜像内的 git 源码目录固定到指定 fork 分支（vllm / vllm-ascend 共用）。
-# 用法：pin_git_source <label> <dir> <repo> <branch> <proxy> <required:0|1> [编译产物路径...]
-# required=1 时 fetch 失败直接退出，避免静默跑回镜像自带版本。
-# 镜像内是 shallow clone 时按 --depth=1 取，避免把整段历史拉进容器。
-pin_git_source() {
-  local label="$1" dir="$2" repo="$3" branch="$4" proxy="$5" required="$6"
-  shift 6
-  [[ -d "$dir/.git" ]] || return 0
-
-  local base_sha
-  base_sha="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
-
-  local -a depth=()
-  if [[ "$(git -C "$dir" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]]; then
-    depth=(--depth=1)
-  fi
-
-  local ok=0 attempt
-  local fetch_timeout="${GIT_FETCH_TIMEOUT_S:-60}"
-  for attempt in 1 2 3 4 5; do
-    echo "[$label] fetch attempt ${attempt}/5 (branch=${branch}, timeout=${fetch_timeout}s)"
-    if GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-       https_proxy="$proxy" http_proxy="$proxy" \
-       timeout --signal=TERM --kill-after=10 "$fetch_timeout" \
-       git -C "$dir" fetch --no-tags "${depth[@]}" "$repo" "$branch"; then
-      ok=1
-      break
-    fi
-    echo "[$label] fetch attempt ${attempt}/5 failed, retry in 3s"
-    sleep 3
-  done
-  if [[ "$ok" != "1" ]]; then
-    if [[ "$required" == "1" ]]; then
-      echo "[$label] ERROR: cannot fetch $branch from $repo (check $(tr 'a-z-' 'A-Z_' <<< "$label")_FETCH_PROXY / network);" \
-           "refusing to start on the image's bundled revision" >&2
-      exit 1
-    fi
-    echo "[$label] WARN: fetch failed, keep $(git -C "$dir" rev-parse --short HEAD)"
-    return 0
-  fi
-
-  git -C "$dir" checkout -f -B "$branch" FETCH_HEAD
-  echo "[$label] pinned to $branch @ $(git -C "$dir" rev-parse --short HEAD) (image: ${base_sha:-unknown})"
-
-  # 编译产物（csrc/flash-attn 等）是镜像按 base_sha 预编译的：只替换 Python 源码没问题，
-  # 分支若改了编译源码，运行时会 import 失败或 kernel 不匹配，需要重建镜像。
-  if [[ -n "$base_sha" && "$#" -gt 0 ]] \
-     && ! git -C "$dir" diff --quiet "$base_sha" HEAD -- "$@" 2>/dev/null; then
-    echo "[$label] WARN: branch differs from the image build ($base_sha..HEAD) under: $*;" \
-         "Python-only switch — rebuild the image if import or a kernel fails" >&2
-  fi
-}
 
 # 可选：把镜像内的 vllm 固定到指定 fork 分支。
 # 镜像是 editable install（__editable__.vllm-0.33.0+empty.pth 指向该目录），
@@ -233,61 +182,3 @@ PY
 )"
   export LD_LIBRARY_PATH="${_lib_paths}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-
-# capture 尺寸必须为 (spec_tokens+1) 的整数倍
-capture_sizes() {
-  local seqs="${1:?max_num_seqs}" spec="${2:?spec_tokens}"
-  python3 -c "s=$spec+1; print(','.join(str(s*i) for i in range(1,$seqs+1)))"
-}
-
-# prefill 图的 token 档位：P_PREFILL_CAPTURE_TOKENS（逗号分隔，支持中文逗号）。
-# 缺省沿用 decode 风格的 (spec+1)*i 网格（旧行为）。纯 P 实例应显式给出与
-# max_num_batched_tokens 对齐的档位，例如 4096,8192,16384；否则抓出来的
-# 4..384 小图命中不了真实的 prefill chunk，等于白抓。
-prefill_capture_sizes() {
-  local seqs="${1:?max_num_seqs}" spec="${2:?spec_tokens}" configured="${3:-}"
-  if [[ -z "$configured" ]]; then
-    capture_sizes "$seqs" "$spec"
-    return 0
-  fi
-  python3 - "$configured" <<'PY'
-import sys
-
-raw = sys.argv[1].replace("，", ",")
-values = sorted({int(x) for x in raw.split(",") if x.strip()})
-if not values or values[0] <= 0:
-    raise SystemExit(f"P_PREFILL_CAPTURE_TOKENS 非法: {raw!r}")
-print(",".join(map(str, values)))
-PY
-}
-
-# 生成 V2 runner 的 compilation-config。
-#   FULL_DECODE_ONLY：只按请求数建 decode 图（PD 的 decode 不做 prefill）
-#   FULL / FULL_AND_PIECEWISE：prefill 按 token 数、decode 按请求数分别建图
-#   PIECEWISE / NONE：统一按 token 数（旧行为）
-# 第四个参数是可选的 prefill token 档位（P_PREFILL_CAPTURE_TOKENS）。
-# 旧字段 cudagraph_capture_sizes 在 V2 runner 下已弃用。
-compilation_config() {
-  local mode="${1:?cudagraph_mode}" seqs="${2:?max_num_seqs}" spec="${3:?spec_tokens}"
-  local configured="${4:-}"
-  local tokens requests prefill
-  tokens="$(capture_sizes "$seqs" "$spec")"
-  prefill="$(prefill_capture_sizes "$seqs" "$spec" "$configured")"
-  case "$mode" in
-    FULL_DECODE_ONLY)
-      requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
-      # 必须显式给空数组：省略该字段时 vLLM 会回退到 legacy shared_sizes，
-      # 反而生成一套 prefill 网格。
-      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[],"decode_cudagraph_capture_request_sizes":[%s]}' \
-        "$mode" "$requests"
-      ;;
-    *FULL*)
-      requests="$(python3 -c "print(','.join(map(str, range(1,$seqs+1))))")"
-      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s],"decode_cudagraph_capture_request_sizes":[%s]}' \
-        "$mode" "$prefill" "$requests"
-      ;;
-    *)
-      printf '{"cudagraph_mode":"%s","prefill_cudagraph_capture_token_sizes":[%s]}' "$mode" "$prefill"
-      ;;
-  esac
-}

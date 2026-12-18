@@ -3,13 +3,11 @@
 set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-SRC="$SELF_DIR/engine/common.sh"
-
-# Extract the function from common.sh (between "pin_git_source() {" and the first "^}")
-awk '/^pin_git_source\(\) \{/{f=1} f{print} f&&/^\}/{exit}' "$SRC" > /tmp/pin_fn.sh
-bash -n /tmp/pin_fn.sh
-# shellcheck disable=SC1091
-source /tmp/pin_fn.sh
+SRC="$SELF_DIR/engine/lib.sh"
+bash -n "$SRC"
+export GIT_RETRY_SLEEP_S=0
+# shellcheck disable=SC1090
+source "$SRC"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

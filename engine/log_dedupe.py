@@ -112,25 +112,40 @@ def strip_progress(seg: str) -> tuple[str, bool]:
 class RawLog:
     """全量原始行（去重前）落盘到宿主可见目录；超限轮转一份 .1。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        raw_dir: str | None = None,
+        tag: str | None = None,
+        *,
+        max_bytes: int = RAW_MAX_BYTES,
+        pid: int | None = None,
+        stderr=None,
+    ) -> None:
         self.path = ""
         self._fh = None
-        raw_dir = os.environ.get("LOG_DEDUPE_RAW_DIR")
+        self.max_bytes = max_bytes
         if raw_dir is None:
-            raw_dir = os.path.join(os.environ.get("HOME", "/root"), ".cache", "vllm-logs")
+            raw_dir = os.environ.get("LOG_DEDUPE_RAW_DIR")
+            if raw_dir is None:
+                raw_dir = os.path.join(
+                    os.environ.get("HOME", "/root"), ".cache", "vllm-logs"
+                )
         if not raw_dir:
             return
-        tag = os.environ.get("LOG_DEDUPE_TAG", "engine")
+        if tag is None:
+            tag = os.environ.get("LOG_DEDUPE_TAG", "engine")
+        if pid is None:
+            pid = os.getpid()
         try:
             os.makedirs(raw_dir, exist_ok=True)
-            self.path = os.path.join(raw_dir, f"raw-{tag}-{os.getpid()}.log")
+            self.path = os.path.join(raw_dir, f"raw-{tag}-{pid}.log")
             self._fh = open(self.path, "a", encoding="utf-8", errors="replace")
         except OSError as exc:
             self.path = ""
             self._fh = None
             print(
                 f"[log-dedupe] WARN: cannot open raw log in {raw_dir}: {exc}",
-                file=sys.stderr,
+                file=stderr if stderr is not None else sys.stderr,
                 flush=True,
             )
 
@@ -140,7 +155,7 @@ class RawLog:
         try:
             self._fh.write(line + "\n")
             self._fh.flush()
-            if self._fh.tell() > RAW_MAX_BYTES:
+            if self._fh.tell() > self.max_bytes:
                 self._fh.close()
                 os.replace(self.path, self.path + ".1")
                 self._fh = open(self.path, "a", encoding="utf-8", errors="replace")
@@ -154,6 +169,64 @@ class RawLog:
             except OSError:
                 pass
             self._fh = None
+
+
+class DedupeProcessor:
+    """单进程日志过滤/去重状态机（纯内存、无 I/O，便于单元测试）。"""
+
+    def __init__(self, max_seen: int = MAX_SEEN) -> None:
+        self.max_seen = max_seen
+        self.seen: OrderedDict[bytes, None] = OrderedDict()
+        self.suppressed = 0
+        self.filtered_noise = 0
+        self._skip_warning_source = False
+
+    def process_line(self, chunk: str) -> list[str]:
+        """处理一行（不含行尾换行），返回应输出的行列表。"""
+        out: list[str] = []
+        # tqdm 用 \r 刷新进度，chunk 里可能有多段甚至粘着下一条日志；
+        # 逐段处理，进度段丢弃，粘在后面的真实日志继续走过滤/去重。
+        for seg in chunk.split("\r"):
+            if not seg:
+                continue
+            line, was_progress = strip_progress(seg)
+            if was_progress:
+                self.filtered_noise += 1
+                if not line:
+                    continue
+            if FUTURE_WARN_RE.search(line) or DEPLOY_ENV_WARN_RE.search(line):
+                self._skip_warning_source = bool(FUTURE_WARN_RE.search(line))
+                self.filtered_noise += 1
+                continue
+            if self._skip_warning_source:
+                self._skip_warning_source = False
+                if line[:1] in (" ", "\t"):
+                    self.filtered_noise += 1
+                    continue
+            if not line.strip():
+                out.append(line)
+                continue
+            if ERROR_RE.search(line) or NO_DEDUPE_RE.search(line):
+                out.append(line)
+                continue
+            key = digest_key(line)
+            if key in self.seen:
+                self.suppressed += 1
+                self.seen.move_to_end(key)
+                continue
+            self.seen[key] = None
+            if len(self.seen) > self.max_seen:
+                self.seen.popitem(last=False)
+            out.append(line)
+        return out
+
+    def summary_line(self) -> str | None:
+        if not (self.suppressed or self.filtered_noise):
+            return None
+        return (
+            f"[log-dedupe] suppressed {self.suppressed} duplicate log line(s), "
+            f"filtered {self.filtered_noise} noisy line(s)"
+        )
 
 
 def main(argv: list[str]) -> int:
@@ -185,49 +258,12 @@ def main(argv: list[str]) -> int:
 
     out = sys.stdout
     raw_log = RawLog()
-    seen: OrderedDict[bytes, None] = OrderedDict()
-    suppressed = 0
-    filtered_noise = 0
-    skip_warning_source = False
+    processor = DedupeProcessor()
     try:
         for raw in child.stdout:
             chunk = raw.decode("utf-8", "replace").rstrip("\n")
             raw_log.write(chunk)
-            # tqdm 用 \r 刷新进度，chunk 里可能有多段甚至粘着下一条日志；
-            # 逐段处理，进度段丢弃，粘在后面的真实日志继续走过滤/去重。
-            for seg in chunk.split("\r"):
-                if not seg:
-                    continue
-                line, was_progress = strip_progress(seg)
-                if was_progress:
-                    filtered_noise += 1
-                    if not line:
-                        continue
-                if FUTURE_WARN_RE.search(line) or DEPLOY_ENV_WARN_RE.search(line):
-                    skip_warning_source = bool(FUTURE_WARN_RE.search(line))
-                    filtered_noise += 1
-                    continue
-                if skip_warning_source:
-                    skip_warning_source = False
-                    if line[:1] in (" ", "\t"):
-                        filtered_noise += 1
-                        continue
-                if not line.strip():
-                    out.write(line + "\n")
-                    out.flush()
-                    continue
-                if ERROR_RE.search(line) or NO_DEDUPE_RE.search(line):
-                    out.write(line + "\n")
-                    out.flush()
-                    continue
-                key = digest_key(line)
-                if key in seen:
-                    suppressed += 1
-                    seen.move_to_end(key)
-                    continue
-                seen[key] = None
-                if len(seen) > MAX_SEEN:
-                    seen.popitem(last=False)
+            for line in processor.process_line(chunk):
                 out.write(line + "\n")
                 out.flush()
     finally:
@@ -235,11 +271,9 @@ def main(argv: list[str]) -> int:
         raw_log.close()
     if rc < 0:
         rc = 128 - rc  # 被信号终止时沿用 shell 的 128+N 约定
-    if suppressed or filtered_noise:
-        out.write(
-            f"[log-dedupe] suppressed {suppressed} duplicate log line(s), "
-            f"filtered {filtered_noise} noisy line(s)\n"
-        )
+    summary = processor.summary_line()
+    if summary is not None:
+        out.write(summary + "\n")
         out.flush()
     return rc
 
