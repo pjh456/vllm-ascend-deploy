@@ -4,10 +4,11 @@
 
 | 现象 | 排查方向 |
 |---|---|
-| `make check` 报端口重复 | PD 模式检查 `P_PORT` / `D_PORT` / `ROUTER_PORT` / `METRICS_PORT`；单实例检查 `S_PORT` |
+| `make check` 报端口重复 | PD 模式检查 `P_PORT` / `D_PORT` / `ROUTER_PORT` / `METRICS_PORT`；单实例检查 `S_PORT` / `ROUTER_PORT` / `METRICS_PORT`（`S_PORT` 必须为内部端口且不等于 `ROUTER_PORT`） |
 | 容器启动但 `/health` 一直不通 | 执行 `make logs`；检查模型路径、显存利用率与 capture 配置 |
-| router 未启动 | router 依赖两个引擎 healthy；先检查 `make ps` 与引擎日志 |
-| `curl router:8080/health` 返回 404 | router 没有 `/health`；用 `/healthcheck`（compose 健康检查使用，就绪 200 / 否则 503）或 `/v1/models` 探活 |
+| router 未就绪/一直 503 | router 独立轮询后端 `/v1/models`；检查 `docker logs` 中 `backends not ready`、引擎健康与 `make ps`；单实例确认 `S_PORT` 与 router 环境一致 |
+| 单实例客户端连 8080 失败或行为不符 | 单实例对外入口是 `ROUTER_PORT`（默认 8080），`S_PORT`（默认 8300）只是引擎内部端口；确认已启动 `router` 服务（`make ps`） |
+| `curl router:8080/health` 返回 503 | `/health` 与 `/healthcheck` 响应一致：后端未就绪返回 503，查看 `backends` 字段与 router/引擎日志；就绪为 200 |
 | 单实例启动后内存大幅上涨 | Engram/PLE 处于 CPU offload，该 w4a8 checkpoint 的 BF16 表约 95.4 GiB，宿主内存至少 128 GB；使用 `free -h` 确认未触发 OOM |
 | 单实例报 `SPEC_METHOD=dflash 需要 DRAFT` | 使用模型自带 MTP 时改为 `SPEC_METHOD=qwen3_5_mtp`，并将 `DRAFT` 置空 |
 | 单实例 KV 池未生效 | 确认 `S_KV_TRANSFER_CONFIG` 非空、`kv-meta` 健康、`mmc-local.conf` 的 `world_size` ≥ TP |

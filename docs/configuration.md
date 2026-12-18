@@ -23,7 +23,8 @@
 | `COMMON_MAX_MODEL_LEN=262144` | `--max-model-len 262144`（P/D/单实例共享） |
 | `P_GPU_MEMORY_UTILIZATION=0.85` | `--gpu-memory-utilization 0.85`（仅 prefill） |
 | `D_MAX_NUM_BATCHED_TOKENS=1536` | `--max-num-batched-tokens 1536`（仅 decode） |
-| `S_PORT=8080` | `--port 8080`（仅单实例，同时为对外端口） |
+| `S_PORT=8300` | `--port 8300`（仅单实例，引擎内部监听端口） |
+| `ROUTER_PORT=8080` | gateway/router 对外监听端口（PD 与 single 共用） |
 | `COMMON_ENABLE_PREFIX_CACHING=true` | `--enable-prefix-caching`（布尔 flag） |
 | `COMMON_ENABLE_PREFIX_CACHING=false` | 不添加该参数 |
 | `P_KV_TRANSFER_CONFIG=@/opt/vllm/hosts/<host>/kv-p.json` | 参数值从 JSON 文件读取 |
@@ -43,9 +44,12 @@
   - `FULL_DECODE_ONLY`：decode 使用请求数网格 `1..MAX_NUM_SEQS`，并显式写入空的 `prefill_cudagraph_capture_token_sizes`。
   - `FULL` / `FULL_AND_PIECEWISE`：同时生成 prefill token 网格与 decode 请求数网格。
   - 注：当前 `engine/single.sh` 未向 `compilation_config` 传入第四参数，`S_PREFILL_CAPTURE_TOKENS` 暂不生效（单实例模板默认 `FULL_DECODE_ONLY`；需启用 token 图时待确认/修复脚本）。
-- 单实例模式下 `S_*` 覆盖 `COMMON_*`，例如 `S_MAX_NUM_SEQS` 覆盖 `COMMON_MAX_NUM_SEQS`。
+- 单实例模式下 `S_*` 覆盖 `COMMON_*`，例如 `S_MAX_NUM_SEQS` 覆盖 `COMMON_MAX_NUM_SEQS`；`S_PORT` 只决定单实例引擎内部端口，对外入口始终是 `ROUTER_PORT`。
+- `ROUTER_IMPL` 仅 PD 模式生效（`pd` 或 `layerwise`）；single 模式固定使用一跳单实例拓扑。
 
 建议在启动前使用 `make args` 预览拼装结果。无法识别的变量会作为 `--flag` 传给 vLLM 并导致启动报错。
+
+监控接口与本地事件缓存相关环境变量（`PD_MONITOR*`）由 router/gateway 读取，详见 [日志与监控](logging.md)；它们都以注释形式列在 `hosts/.env.example` 中，按需取消注释启用。
 
 ## 路径约定
 

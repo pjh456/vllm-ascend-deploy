@@ -4,7 +4,7 @@
 
 ## 模式说明
 
-`compose.yaml` 中的 `single` 服务位于 `profiles: ["single"]` 下，`STACK_MODE=single` 时激活。PD 相关的 `kv-master` / `prefill` / `decode` / `router` 位于 `profiles: ["pd"]` 下，不会启动；`kv-meta` 的 profile 是 `["pd", "single"]`，且 `single` 显式 `depends_on` 它，因此单实例模式仍会启动 `kv-meta`（即使 `S_KV_TRANSFER_CONFIG` 留空）。
+`compose.yaml` 中的 `single` 服务位于 `profiles: ["single"]` 下，`STACK_MODE=single` 时激活。`router` 的 profile 为 `["pd", "single"]`，两种模式都会启动，单实例对外统一经 `router`（`ROUTER_PORT`，默认 8080）暴露 OpenAI 兼容 API；`single` 引擎只监听内部端口 `S_PORT`（模板默认 8300），两者不能相同。PD 专用的 `kv-master` / `prefill` / `decode` 位于 `profiles: ["pd"]` 下，不会启动；`kv-meta` 的 profile 是 `["pd", "single"]`，且 `single` 显式 `depends_on` 它，因此单实例模式仍会启动 `kv-meta`（即使 `S_KV_TRANSFER_CONFIG` 留空）。
 
 ## 切换步骤
 
@@ -18,11 +18,13 @@ make up HOST=node1        # 大模型可增加 UP_TIMEOUT=3600
 
 将已有 PD 主机切换为单实例时，先将 `STACK_MODE` 改为 `single`，再从 `hosts/.env.example` 补充 `S_*` 段（`check.py` 会按模式检查必填键），然后依次执行 `make down` 与 `make up`，避免旧 P/D 容器继续占用设备。
 
+如果已有单实例主机之前把 `S_PORT` 设为 8080（旧的直连模式），接入 router 后需要把 `S_PORT` 改为内部端口（例如 8300），保留 `ROUTER_PORT=8080` 作为对外入口；`make check` 会检查端口重复并报错。
+
 ## 与 PD 模式的差异
 
 | 项目 | PD 模式 | 单实例模式 |
 |---|---|---|
-| 入口 | `router:8080` | `single:8080`（由 `S_PORT` 决定；不启动 router，不会冲突） |
+| 入口 | `router:8080` | `router:8080`（两种模式一致；`single` 引擎监听内部 `S_PORT=8300`） |
 | 推理进程 | prefill + decode | 单个 vLLM 进程（prefill/decode 聚合） |
 | KV 基础设施 | Mooncake + MemCache | 可选：MemCache KV 池（`kv_both`）；`kv-meta` MetaService 总是随 `single` 启动 |
 | NPU | P/D 各一组 | `S_NPUS` 指定，通常为 8 卡 |
@@ -65,7 +67,8 @@ COMMON_QUANTIZATION=ascend
 # 留空表示不传 --prefix-cache-retention-interval
 COMMON_PREFIX_RETENTION=
 
-S_PORT=8080
+S_PORT=8300
+ROUTER_PORT=8080
 S_NPUS=0,1,2,3,4,5,6,7
 S_GPU_MEMORY_UTILIZATION=0.93
 S_MAX_NUM_SEQS=32

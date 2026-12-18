@@ -3,7 +3,7 @@
 本项目提供基于 Docker Compose 的 vLLM Ascend 单机部署骨架，支持两种模式：
 
 - **PD 模式（默认）**：Prefill / Decode 分离（1P1D），请求经 PD shim 编排，KV 缓存由 Mooncake 与 MemCache 组成分层池。
-- **单实例模式**：Prefill 与 Decode 在同一 vLLM 进程中完成，直接暴露 OpenAI 兼容 API，适用于无法在 1P1D 拓扑中容纳的大模型。
+- **单实例模式**：Prefill 与 Decode 在同一 vLLM 进程中完成，经统一 router 暴露 OpenAI 兼容 API，适用于无法在 1P1D 拓扑中容纳的大模型。
 
 设计目标：一进程一容器、环境变量驱动启动参数、事件驱动健康检查、主机配置与仓库分离。
 
@@ -39,7 +39,7 @@ make ps HOST=node1
 make logs HOST=node1
 ```
 
-`make up` 会根据 `STACK_MODE` 启动对应 profile。PD 模式需等待 prefill 与 decode 的 `/health` 均通过后才启动 router（并等待 router 的 `/healthcheck`），默认最长等待 30 分钟；单实例模式等待 `kv-meta` 与 `single` 的 `/health`，不启动 router。
+`make up` 会根据 `STACK_MODE` 启动对应 profile。两种模式都启动 `router` 作为唯一对外入口（`ROUTER_PORT`，默认 8080）；PD 模式等待 prefill/decode 就绪，单实例模式等待 `kv-meta` 与 `single` 就绪，同时等待 router 的 `/healthcheck`。默认最长等待 30 分钟。单实例的 `S_PORT` 是引擎内部端口（模板默认 8300），客户端统一访问 `ROUTER_PORT`。
 
 完整的前置条件、命令说明与运行约束见 [运行与维护](docs/operations.md)。
 
@@ -157,7 +157,8 @@ stdout 过滤 `FutureWarning` 行及其源码行（raw 日志保留全量）。
 
 ## 文档
 
-- [架构与仓库结构](docs/architecture.md)：PD / 单实例拓扑、PD Proxy 实现与目录说明。
+- [架构与仓库结构](docs/architecture.md)：统一网关、PD / 单实例拓扑、接口契约与目录说明。
+- [日志与监控](docs/logging.md)：引擎与 gateway 日志格式、字段口径、指标、调试 capture 与后续监控接入点。
 - [配置参考](docs/configuration.md)：环境变量层级、参数命名约定、源码分支切换、额外 Python 包、additional-config 与 KV 连接器。
 - [单实例部署](docs/single-instance.md)：模式切换、与 PD 的差异，以及 Qwen3.8-Flash-Next 参考配置。
 - [性能诊断与测量记录](docs/performance.md)：指标采集、图覆盖、算子 trace、现场取证与历史测量记录。

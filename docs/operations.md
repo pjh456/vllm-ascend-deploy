@@ -24,7 +24,7 @@
 | `make up-service HOST=node1 SERVICE=router` | 仅重建单个服务，不处理依赖服务 |
 | `make restart-service HOST=node1 SERVICE=router` | 仅重启单个服务，不重新读取配置 |
 | `make router HOST=node1` | 重建 router 服务 |
-| `make perf HOST=node1 ARGS="warmup\|bench\|sweep\|profile\|collect\|logstats ..."` | 性能诊断：预热、指标采集、trace、现场取证 |
+| `make perf HOST=node1 ARGS="warmup\|bench\|sweep\|profile\|collect\|logstats ..."` | 性能诊断：预热、指标采集、trace、现场取证（直连引擎内部端口） |
 | `make install-unit` | 渲染并安装 systemd 单元（需要 sudo） |
 
 `HOST` 可以包含点号（例如 `1.2`），Makefile 会自动将项目名转换为合法形式（`vllm-1-2`）。
@@ -32,16 +32,17 @@
 ## 启动与关闭语义
 
 - 引擎服务（prefill / decode / single）使用 `restart: "no"`，崩溃后停止，不会无限重启；需要开机自启时使用 `systemd/vllm-stack@.service`。
-- 基础设施与 router 使用 `restart: unless-stopped`，可在秒级启动并独立重启。单实例模式不启动 router 与 Mooncake master；`kv-meta` 的 profile 为 `["pd", "single"]` 且 `single` 显式 `depends_on` 它，因此单实例模式总是启动 `kv-meta`（即使不配置 KV 池）。
+- 基础设施与 router 使用 `restart: unless-stopped`，可在秒级启动并独立重启。router/gateway 在 PD 与 single 模式都运行；`kv-meta` 的 profile 为 `["pd", "single"]` 且 `single` 显式 `depends_on` 它，因此单实例模式总是启动 `kv-meta`（即使不配置 KV 池）。
 - 引擎服务启用 compose `init: true`：Docker 注入的 init（tini）作为容器 `PID 1` 回收孤儿进程并转发信号；入口链最终 `exec python3 log_dedupe.py -- vllm serve ...`，由 `log_dedupe.py` 作为轻量 supervisor 合并/去重日志、转发 SIGTERM/SIGINT/SIGHUP 给 vLLM 子进程并传递退出码（`docker stop` 信号经 tini → `log_dedupe.py` → vLLM 转发）。去重前的原始日志落盘到 `${CACHE_ROOT}/vllm-logs/`。
 - `env/common.env` 为引擎设置 `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=60`：仅给 EngineCore/Worker 收到 SIGTERM 后的清理宽限，不改变默认 `--shutdown-timeout=0`（立即 abort 在途请求）的语义。引擎 `stop_grace_period` 默认 240 秒（`${STOP_GRACE:-240s}`），必须大于内部清理宽限；`router`、`kv-meta`、`kv-master` 为 30 秒。
 - 使用 `systemd/vllm-stack@.service` 时，单元内 `TimeoutStopSec=300` 需不小于 `STOP_GRACE` + 余量；修改单元文件后需重新执行 `make install-unit` 并 `systemctl daemon-reload`。
 - 健康检查：
   - `prefill` / `decode`：`curl 127.0.0.1:<port>/health`
-  - `single`：`curl 127.0.0.1:${S_PORT}/health`（compose 中未设 `S_PORT` 时回退 8088）
-  - `router`：`curl http://${BIND_IP}:${ROUTER_PORT}/healthcheck`（就绪 200，否则 503；router 没有 `/health`，访问返回 404）；可用 `/v1/models` 探活
+  - `single`：`curl 127.0.0.1:${S_PORT}/health`（引擎内部端口，模板默认 8300；compose 未设时回退 8300）
+  - `router`：`curl http://${BIND_IP}:${ROUTER_PORT}/health` 或 `/healthcheck`（两者同一响应，就绪 200，否则 503）；响应包含 `status`、`mode`、`backends`、`active_requests`、`total_requests`。也可用 `/v1/models` 探活
   - `start_interval` 默认 10s（`HEALTH_START_INTERVAL`）、`interval` 默认 15s（`HEALTH_INTERVAL`）：端口就绪后转为健康；`start_period` 默认 30m，仅作为告警上限。
-  - `single` 通过 `depends_on: condition: service_healthy` 等待 `kv-meta`；`router` 通过 `depends_on: condition: service_healthy` 等待两个引擎。
+  - `single` 通过 `depends_on: condition: service_healthy` 等待 `kv-meta`；`router` 启动后自行轮询后端 `/v1/models` 判断就绪，不再硬依赖具体引擎服务；`make up --wait` 同时等待引擎与 router 健康。
+  - 监控接口：`GET http://${BIND_IP}:${ROUTER_PORT}/monitor/active`、`/monitor/requests`、`/monitor/events`、`/monitor/backends`、`/monitor/vllm/{role}/metrics`；设置 `PD_MONITOR_TOKEN` 后需 `Authorization: Bearer <token>`。详见 [日志与监控](logging.md)。
 
 ## 关键约束
 
@@ -56,7 +57,7 @@
    容器直接使用宿主网络，端口不能重复；监听地址由 `BIND_IP` 决定。
 
 4. **router 与 KV 连接器**
-   `KV_CONNECTOR` / `KV_BOOTSTRAP_PORT` 等键保留给 `vllm-router`，当前默认的 shim（`shim/pd_proxy.py`）不使用它们，而是直接使用 prefill 响应中的 `kv_transfer_params`。保留的 vllm-router 路径中，使用 `--kv-connector mooncake` 时 `--prefill <url> <port>` 的第二个参数为 bootstrap 端口；部分传输后端（例如 memfabric）握手语义不同，可设为 `none`。`check.py` 仍会校验 `kv-p.json` 的 Mooncake `kv_port` 与 `KV_BOOTSTRAP_PORT`（非空且非 `none` 时）一致。
+   `KV_CONNECTOR` / `KV_BOOTSTRAP_PORT` 等键保留给 `vllm-router`，当前默认的 PD 拓扑（`shim/gateway/topologies/pd.py`）不使用它们，而是直接使用 prefill 响应中的 `kv_transfer_params`。single 模式固定使用一跳 `SingleTopology`，忽略 `ROUTER_IMPL` 与 KV 连接器相关 PD 键。保留的 vllm-router 路径中，使用 `--kv-connector mooncake` 时 `--prefill <url> <port>` 的第二个参数为 bootstrap 端口；部分传输后端（例如 memfabric）握手语义不同，可设为 `none`。`check.py` 仍会校验 `kv-p.json` 的 Mooncake `kv_port` 与 `KV_BOOTSTRAP_PORT`（非空且非 `none` 时）一致。
 
 5. **不要提交真实配置**
    `hosts/*`、`versions.env`、`*.secret.env` 已在 `.gitignore` 中。`git add -f` 会绕过忽略规则，应避免误用。
