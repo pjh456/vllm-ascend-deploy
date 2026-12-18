@@ -2,6 +2,7 @@ SHELL := /bin/bash
 
 HOST ?=
 UP_TIMEOUT ?= 1800
+PYTHON ?= python3
 STACK_DIR := $(CURDIR)
 
 # 部署模式从 hosts/<host>/.env 的 STACK_MODE 读取；命令行 MODE=... 可覆盖。
@@ -17,7 +18,7 @@ COMPOSE := STACK_DIR=$(STACK_DIR) docker compose -p $(PROJECT) --profile $(MODE)
              --env-file hosts/$(HOST)/.env \
              -f compose.yaml -f hosts/$(HOST)/host.yaml
 
-.PHONY: guard init check up down clean-hugepages logs ps install-unit args up-service restart-service router perf
+.PHONY: guard init check up down clean-hugepages logs ps install-unit args up-service restart-service router perf test
 
 guard:
 	@test -n "$(HOST)" || { echo "缺少 HOST，例如: make up HOST=1.2"; exit 1; }
@@ -76,6 +77,9 @@ perf: guard
 # router 常用快捷方式
 router: guard
 	@$(COMPOSE) up -d --no-deps --force-recreate router
+
+test:
+	@$(PYTHON) -m pytest -q tests
 
 install-unit:
 	sed "s#__STACK_DIR__#$(CURDIR)#g" systemd/vllm-stack@.service \

@@ -1,0 +1,6 @@
+# CI / local test dependencies (pure CPU, no NPU/Docker/network required)
+pytest>=8,<10
+fastapi>=0.110,<1
+httpx>=0.27,<1
+uvicorn>=0.29,<1
+PyYAML>=6,<7
