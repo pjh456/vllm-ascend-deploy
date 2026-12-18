@@ -14,6 +14,7 @@ export ASCEND_RT_VISIBLE_DEVICES="$S_NPUS"
 MAX_SEQS="$(effective S MAX_NUM_SEQS)"
 SPEC="$(effective S SPEC_TOKENS)"
 CAPTURE_MODE="$(effective S CAPTURE_MODE)"
+PREFILL_TOKENS="$(effective S PREFILL_CAPTURE_TOKENS)"
 SPEC_METHOD="$(effective S SPEC_METHOD)"
 : "${MAX_SEQS:?MAX_NUM_SEQS 未设置}" "${SPEC:?SPEC_TOKENS 未设置}" "${CAPTURE_MODE:?S_CAPTURE_MODE 未设置}"
 
@@ -22,7 +23,7 @@ install_extra_pip_packages S
 
 ARGS+=(
   --compilation-config
-  "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC")"
+  "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC" "$PREFILL_TOKENS")"
 )
 
 # 投机解码：

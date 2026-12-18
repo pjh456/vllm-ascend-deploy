@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -214,6 +215,34 @@ def test_decode_and_single_dry_run_speculative_branches():
     )
     assert proc_draft.returncode == 0, proc_draft.stderr
     assert "dflash" in proc_draft.stdout and "/models/draft" in proc_draft.stdout
+
+
+def test_single_dry_run_uses_prefill_capture_tokens():
+    env = {
+        "HOME": "/tmp",
+        "DRY_RUN": "1",
+        "HOST_ID": "h",
+        "BIND_IP": "127.0.0.1",
+        "NIC": "eth0",
+        "MODEL": "/models/m",
+        "S_PORT": "8300",
+        "S_NPUS": "0,1",
+        "S_MAX_NUM_SEQS": "4",
+        "S_SPEC_TOKENS": "6",
+        "S_SPEC_METHOD": "qwen3_5_mtp",
+        "S_CAPTURE_MODE": "PIECEWISE",
+        "S_PREFILL_CAPTURE_TOKENS": "8192，4096",
+        "COMMON_PREFILL_CAPTURE_TOKENS": "1024",
+    }
+    proc = _bash("single.sh", env)
+    assert proc.returncode == 0, proc.stderr
+    argv = shlex.split(proc.stdout)
+    config = json.loads(argv[argv.index("--compilation-config") + 1])
+    assert config["cudagraph_mode"] == "PIECEWISE"
+    assert config["prefill_cudagraph_capture_token_sizes"] == [4096, 8192]
+
+    proc_invalid = _bash("single.sh", {**env, "S_PREFILL_CAPTURE_TOKENS": "0,4096"})
+    assert "PREFILL_CAPTURE_TOKENS 非法" in proc_invalid.stderr
 
 
 def test_invalid_prefill_capture_tokens_fails():
