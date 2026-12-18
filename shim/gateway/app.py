@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -26,11 +27,11 @@ from .contracts import (
     UpstreamHTTPError,
     next_req_id,
 )
+from .monitor import RequestRegistry
 from .sse import (
     OutputEvent,
     aclose_quietly,
     encode_response_chunk,
-    extract_cached_tokens,
     loads as json_loads,
     strip_debug_fields,
 )
@@ -88,18 +89,33 @@ def _error_payload(message: str, error_type: str, code: str) -> dict:
     return {"error": {"message": message, "type": error_type, "code": code}}
 
 
+def _rid_headers(request_id: str) -> dict[str, str]:
+    return {"X-Request-Id": request_id}
+
+
+def _sse_event_bytes(event: dict) -> bytes:
+    data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"id: {event.get('seq')}\n"
+        f"event: {event.get('event')}\n"
+        f"data: {data}\n\n"
+    ).encode("utf-8")
+
+
 class Gateway:
     def __init__(self, topology: Topology, cfg: config.GatewayConfig) -> None:
         self.topology = topology
         self.cfg = cfg
         self.active_requests = 0
         self.total_requests = 0
+        self.registry = RequestRegistry(topology.name)
 
     # ---- 生命周期 -----------------------------------------------------------
     def build_app(self) -> FastAPI:
         @asynccontextmanager
         async def lifespan(_app: FastAPI):
             metrics.set_inflight(0)
+            metrics.set_active_requests(self.topology.name, 0)
             for role in self.topology.backend_readiness():
                 metrics.set_backend_ready(role, False)
             await self.topology.start()
@@ -143,6 +159,35 @@ class Gateway:
         @app.post("/reset_prefix_cache")
         async def handle_reset_prefix_cache(request: Request):
             return await self.handle_reset_prefix_cache(request)
+
+        # ---- 只读监控接口 ---------------------------------------------------
+        @app.get("/monitor/active")
+        async def monitor_active(request: Request):
+            return self.handle_monitor_active(request)
+
+        @app.get("/monitor/stats")
+        async def monitor_stats(request: Request):
+            return self.handle_monitor_stats(request)
+
+        @app.get("/monitor/requests")
+        async def monitor_requests(request: Request):
+            return self.handle_monitor_requests(request)
+
+        @app.get("/monitor/requests/{request_id}")
+        async def monitor_request(request: Request, request_id: str):
+            return self.handle_monitor_request(request, request_id)
+
+        @app.get("/monitor/events")
+        async def monitor_events(request: Request):
+            return self.handle_monitor_events(request)
+
+        @app.get("/monitor/backends")
+        async def monitor_backends(request: Request):
+            return self.handle_monitor_backends(request)
+
+        @app.get("/monitor/vllm/{role}/metrics")
+        async def monitor_vllm_metrics(request: Request, role: str):
+            return await self.handle_monitor_vllm_metrics(request, role)
 
         # 显式白名单透传：明确支持的后端原生接口，不做隐式 catch-all。
         def passthrough_endpoint(path_template: str):
@@ -197,6 +242,162 @@ class Gateway:
         if failures:
             return JSONResponse(status_code=500, content={"failed": failures})
         return Response(status_code=200)
+
+    # ---- 监控接口 -----------------------------------------------------------
+    @staticmethod
+    def _monitor_guard(request: Request) -> Response | None:
+        if not config.MONITOR_ENABLED:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        if config.MONITOR_TOKEN:
+            if request.headers.get("authorization", "") != f"Bearer {config.MONITOR_TOKEN}":
+                return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        return None
+
+    def handle_monitor_active(self, request: Request) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        items = self.registry.active_snapshot()
+        by_api: dict[str, int] = {}
+        for item in items:
+            by_api[item["api"]] = by_api.get(item["api"], 0) + 1
+        return JSONResponse(
+            {
+                "now": round(time.time(), 6),
+                "instance_id": self.registry.instance_id,
+                "mode": self.topology.name,
+                "count": len(items),
+                "by_api": by_api,
+                "requests": items,
+            }
+        )
+
+    def handle_monitor_stats(self, request: Request) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        payload = {
+            "mode": self.topology.name,
+            "registry": self.registry.stats(),
+            "backends": self.topology.backend_readiness(),
+        }
+        return JSONResponse(payload)
+
+    def handle_monitor_requests(self, request: Request) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        raw_limit = request.query_params.get("limit", "100")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "limit 必须是正整数"})
+        if limit <= 0:
+            return JSONResponse(status_code=400, content={"error": "limit 必须是正整数"})
+        limit = min(limit, max(1, config.MONITOR_HISTORY_SIZE))
+        items = self.registry.recent(limit)
+        return JSONResponse(
+            {"mode": self.topology.name, "count": len(items), "requests": items}
+        )
+
+    def handle_monitor_request(self, request: Request, request_id: str) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        record = self.registry.get(request_id)
+        if record is None:
+            return JSONResponse(status_code=404, content={"error": "request not found"})
+        return JSONResponse(record)
+
+    def handle_monitor_events(self, request: Request) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        raw_since = request.query_params.get("since_seq")
+        since_seq: int | None = None
+        if raw_since is not None:
+            try:
+                since_seq = int(raw_since)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"error": "since_seq 必须是整数"})
+            if since_seq < 0:
+                return JSONResponse(status_code=400, content={"error": "since_seq 不能为负"})
+        queue = self.registry.subscribe()
+        backlog = self.registry.events_since(since_seq) if since_seq is not None else []
+
+        async def event_stream() -> AsyncIterator[bytes]:
+            try:
+                for event in backlog:
+                    yield _sse_event_bytes(event)
+                while True:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield b": keepalive\n\n"
+                        continue
+                    yield _sse_event_bytes(event)
+            finally:
+                self.registry.unsubscribe(queue)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    def handle_monitor_backends(self, request: Request) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        readiness = self.topology.backend_readiness()
+        backends = []
+        for role, ready in readiness.items():
+            backend = self.topology.backend_client(role)
+            backends.append(
+                {
+                    "role": role,
+                    "host": backend.host,
+                    "port": backend.port,
+                    "ready": bool(ready),
+                    "metrics_path": f"/monitor/vllm/{role}/metrics",
+                }
+            )
+        return JSONResponse(
+            {"mode": self.topology.name, "backends": backends}
+        )
+
+    async def handle_monitor_vllm_metrics(self, request: Request, role: str) -> Response:
+        denied = self._monitor_guard(request)
+        if denied is not None:
+            return denied
+        readiness = self.topology.backend_readiness()
+        if role not in readiness:
+            return JSONResponse(status_code=404, content={"error": f"unknown backend role: {role}"})
+        backend = self.topology.backend_client(role)
+        try:
+            resp = await backend.client.get("/metrics", timeout=3.0)
+        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            return JSONResponse(
+                status_code=502,
+                content=_error_payload(
+                    f"Failed to fetch vLLM metrics from {role}: {exc}",
+                    "upstream_error",
+                    "backend_unavailable",
+                ),
+            )
+        if resp.status_code >= 400:
+            return JSONResponse(
+                status_code=502,
+                content=_error_payload(
+                    f"vLLM metrics from {role} returned HTTP {resp.status_code}",
+                    "upstream_error",
+                    "backend_unavailable",
+                ),
+            )
+        return Response(
+            content=resp.content,
+            media_type=resp.headers.get("content-type", "text/plain; version=0.0.4; charset=utf-8"),
+        )
 
     # ---- 透传接口 -----------------------------------------------------------
     @staticmethod
@@ -310,6 +511,34 @@ class Gateway:
         )
 
     # ---- 生成请求 -----------------------------------------------------------
+    @staticmethod
+    def _prepare_forward_payload(
+        payload: dict, stream_flag: bool, ctx: RequestContext
+    ) -> dict:
+        """为流式请求内部注入 include_usage，以获取精确 token/cache 统计。"""
+        data = dict(payload)
+        if not stream_flag:
+            return data
+        opts = payload.get("stream_options")
+        requested = isinstance(opts, dict) and bool(opts.get("include_usage"))
+        ctx.client_requested_usage = requested
+        if not requested:
+            merged = dict(opts) if isinstance(opts, dict) else {}
+            merged["include_usage"] = True
+            data["stream_options"] = merged
+            ctx.injected_usage = True
+        return data
+
+    @staticmethod
+    def _is_hidden_usage_chunk(ctx: RequestContext, obj: dict) -> bool:
+        return (
+            ctx.stream
+            and ctx.injected_usage
+            and not ctx.client_requested_usage
+            and not obj.get("choices")
+            and isinstance(obj.get("usage"), dict)
+        )
+
     async def handle_generation(self, api: str, request: Request):
         if not self.topology.is_ready():
             logger.warning(
@@ -373,10 +602,12 @@ class Gateway:
 
         stream_flag = bool(req_data.get("stream", False))
         request_length = len(req_body)
-        request_id = (request.headers.get("x-request-id") or "").strip()[:200] or next_req_id()
+        client_request_id = (request.headers.get("x-request-id") or "").strip()[:200] or None
+        request_id = next_req_id()
         self.active_requests += 1
         self.total_requests += 1
         metrics.set_inflight(self.active_requests)
+        metrics.set_active_requests(self.topology.name, self.active_requests)
         request_start = time.time()
         client_ip = (
             (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
@@ -399,19 +630,28 @@ class Gateway:
             client_ip=client_ip,
             request_bytes=request_length,
             original_payload=req_data,
+            client_request_id=client_request_id,
             capture=capture,
         )
+        self.registry.register(ctx)
         released = False
+        response_headers = _rid_headers(request_id)
 
-        async def finalize(status_label: str | None = None) -> None:
+        async def finalize(
+            status_label: str | None = None, error_code: str | None = None
+        ) -> None:
             nonlocal released
             if status_label is not None:
                 ctx.status_label = status_label
+            if error_code is not None:
+                ctx.error_code = error_code
             if released:
                 return
             released = True
+            ctx.phase = "completed"
             self.active_requests = max(0, self.active_requests - 1)
             metrics.set_inflight(self.active_requests)
+            metrics.set_active_requests(self.topology.name, self.active_requests)
 
             def _finish_observability() -> None:
                 if capture is not None:
@@ -440,6 +680,18 @@ class Gateway:
             except Exception:
                 logger.exception("req=%s observability flush failed", request_id)
 
+            event = self.registry.complete(ctx)
+            try:
+                metrics.observe_completion(
+                    self.topology.name,
+                    ctx.prompt_tokens,
+                    ctx.completion_tokens,
+                    ctx.reported_cached_tokens or None,
+                    event.get("cache_hit_ratio"),
+                )
+            except Exception:
+                logger.exception("req=%s monitor metrics update failed", request_id)
+
             elapsed = time.time() - request_start
             ttft = ctx.ttft
             prefill_elapsed = ctx.prefill_elapsed
@@ -462,28 +714,34 @@ class Gateway:
                 elapsed,
             )
 
+        forward_payload = self._prepare_forward_payload(req_data, stream_flag, ctx)
         try:
-            events = await self.topology.open_generation(api, req_data, ctx)
+            events = await self.topology.open_generation(api, forward_payload, ctx)
         except asyncio.CancelledError:
-            await finalize("499")
+            await finalize("499", "cancelled")
             logger.warning("req=%s client cancelled; releasing", request_id)
             raise
         except UpstreamHTTPError as exc:
-            await finalize(str(exc.status_code))
+            await finalize(str(exc.status_code), f"upstream_http_{exc.status_code}")
             return Response(
-                content=exc.content, status_code=exc.status_code, media_type=exc.media_type
+                content=exc.content,
+                status_code=exc.status_code,
+                media_type=exc.media_type,
+                headers=response_headers,
             )
         except BackendUnavailable as exc:
-            await finalize("502")
+            await finalize("502", exc.code)
             return JSONResponse(
                 status_code=502,
+                headers=response_headers,
                 content=_error_payload(exc.message, "upstream_error", exc.code),
             )
         except Exception:
             logger.exception("req=%s upstream open failed", request_id)
-            await finalize("500")
+            await finalize("500", "internal_error")
             return JSONResponse(
                 status_code=500,
+                headers=response_headers,
                 content=_error_payload("Internal gateway error", "server_error", "internal_error"),
             )
 
@@ -491,22 +749,24 @@ class Gateway:
             try:
                 body = b"".join([chunk async for chunk in self._relay(events, ctx)])
             except asyncio.CancelledError:
-                await finalize("499")
+                await finalize("499", "cancelled")
                 logger.warning("req=%s client cancelled; releasing", request_id)
                 raise
             except Exception:
                 logger.exception("req=%s non-stream generation failed", request_id)
-                await finalize("502")
+                await finalize("502", "stream_failed")
                 return JSONResponse(
                     status_code=502,
+                    headers=response_headers,
                     content=_error_payload(
                         "Upstream stream failed before completion", "upstream_error", "stream_failed"
                     ),
                 )
             if not body:
-                await finalize("502")
+                await finalize("502", "empty_upstream_response")
                 return JSONResponse(
                     status_code=502,
+                    headers=response_headers,
                     content=_error_payload(
                         "Upstream backend returned an empty response",
                         "upstream_error",
@@ -514,7 +774,7 @@ class Gateway:
                     ),
                 )
             await finalize("200")
-            return Response(content=body, media_type="application/json")
+            return Response(content=body, media_type="application/json", headers=response_headers)
 
         async def stream_body() -> AsyncIterator[bytes]:
             try:
@@ -522,10 +782,12 @@ class Gateway:
                     yield chunk
             except asyncio.CancelledError:
                 ctx.status_label = "499"
+                ctx.error_code = "cancelled"
                 logger.warning("req=%s client cancelled; releasing", request_id)
                 raise
             except Exception as exc:
                 ctx.status_label = "502"
+                ctx.error_code = "stream_failed"
                 logger.exception("req=%s upstream stream error", request_id)
                 yield encode_response_chunk(
                     _error_payload(f"Upstream stream failed: {exc}", "upstream_error", "stream_failed"),
@@ -536,7 +798,9 @@ class Gateway:
                 await finalize()
 
         return StreamingResponse(
-            stream_body(), media_type="text/event-stream; charset=utf-8"
+            stream_body(),
+            media_type="text/event-stream; charset=utf-8",
+            headers=response_headers,
         )
 
     async def _relay(
@@ -546,6 +810,8 @@ class Gateway:
             async for event in events:
                 if ctx.first_chunk_at is None:
                     ctx.first_chunk_at = time.time()
+                    if ctx.phase in ("pending", "prefill", "decode", "waiting_first_token"):
+                        ctx.phase = "streaming"
                 if event.obj is None:
                     raw = event.raw or b""
                     yield raw + b"\n\n" if ctx.stream else raw
@@ -555,6 +821,8 @@ class Gateway:
                     ctx.capture.feed_obj(obj)
                     strip_debug_fields(obj)
                 self._observe_chunk(ctx, obj)
+                if self._is_hidden_usage_chunk(ctx, obj):
+                    continue
                 yield encode_response_chunk(obj, ctx.stream)
         finally:
             await aclose_quietly(events)
@@ -562,23 +830,49 @@ class Gateway:
     @staticmethod
     def _observe_chunk(ctx: RequestContext, obj: dict) -> None:
         choices = obj.get("choices") or []
-        usage = obj.get("usage") or {}
+        usage = obj.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
         if choices:
+            ctx.chunks += 1
             choice = choices[0] if isinstance(choices[0], dict) else {}
             delta = choice.get("delta") or {}
             message = choice.get("message") or {}
-            content = (
-                delta.get("content") or message.get("content") or choice.get("text") or ""
-            )
+            raw_content = delta.get("content") or message.get("content")
+            content = raw_content if isinstance(raw_content, str) else ""
+            if not content and isinstance(choice.get("text"), str):
+                content = choice["text"]
+            raw_reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+            if raw_reasoning is None:
+                raw_reasoning = message.get("reasoning") or message.get("reasoning_content")
+            reasoning = raw_reasoning if isinstance(raw_reasoning, str) else ""
+            tool_calls = delta.get("tool_calls") or message.get("tool_calls") or []
+            chunk_chars = len(content) + len(reasoning)
+            if tool_calls:
+                try:
+                    chunk_chars += len(json.dumps(tool_calls, ensure_ascii=False))
+                except Exception:
+                    chunk_chars += 1
             if content:
                 ctx.generated_text += content
-            if ctx.stream:
-                ctx.completion_tokens += 1
-            else:
-                ctx.completion_tokens += usage.get("completion_tokens", 0) or 0
-        cached = extract_cached_tokens(obj)
-        if cached > ctx.reported_cached_tokens:
-            ctx.reported_cached_tokens = cached
+            if chunk_chars:
+                ctx.output_chars += chunk_chars
+                if ctx.stream and ctx.first_content_at is None:
+                    ctx.first_content_at = time.time()
+        usage_completion = usage.get("completion_tokens")
+        if isinstance(usage_completion, int):
+            ctx.completion_tokens = usage_completion
+        elif choices and ctx.stream:
+            ctx.completion_tokens += 1
+        usage_prompt = usage.get("prompt_tokens")
+        if isinstance(usage_prompt, int):
+            ctx.prompt_tokens = usage_prompt
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+            ctx.cached_tokens_reported = True
+            cached = details["cached_tokens"]
+            if cached > ctx.reported_cached_tokens:
+                ctx.reported_cached_tokens = cached
 
 
 def create_app(topology: Topology, cfg: config.GatewayConfig) -> FastAPI:

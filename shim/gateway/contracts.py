@@ -26,14 +26,25 @@ class RequestContext:
     client_ip: str
     request_bytes: int
     original_payload: dict
+    client_request_id: str | None = None
     capture: "_TokenCapture | None" = None
+    phase: str = "pending"
     prefill_done_at: float | None = None
     first_chunk_at: float | None = None
+    first_content_at: float | None = None
+    chunks: int = 0
     completion_tokens: int = 0
+    prompt_tokens: int | None = None
     retry_count: int = 0
     reported_cached_tokens: int = 0
+    cached_tokens_reported: bool = False
     generated_text: str = ""
+    output_chars: int = 0
+    prompt_chars: int = 0
     status_label: str = "200"
+    error_code: str | None = None
+    client_requested_usage: bool = False
+    injected_usage: bool = False
     extra: dict = field(default_factory=dict)
 
     @property

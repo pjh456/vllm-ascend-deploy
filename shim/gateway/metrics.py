@@ -21,7 +21,7 @@ try:  # pragma: no cover - 部署镜像里有，本地/精简镜像可能没有
     )
 
     _AVAILABLE = True
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - 本地/精简镜像可能没有
     _AVAILABLE = False
     CONTENT_TYPE_LATEST = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -86,6 +86,24 @@ if _AVAILABLE:
     BACKEND_READY = Gauge(
         "pd_proxy_backend_ready", "Backend readiness (1 ready, 0 down)", ["backend"]
     )
+    ACTIVE_REQUESTS = Gauge(
+        "gateway_active_requests", "Active generation requests", ["mode"]
+    )
+    PROMPT_TOKENS = Counter(
+        "gateway_prompt_tokens_total", "Prompt tokens reported by backends", ["mode"]
+    )
+    COMPLETION_TOKENS = Counter(
+        "gateway_completion_tokens_total", "Completion tokens reported by backends", ["mode"]
+    )
+    CACHED_TOKENS = Counter(
+        "gateway_cached_tokens_total", "Cached prompt tokens reported by backends", ["mode"]
+    )
+    CACHE_HIT_RATIO = Histogram(
+        "gateway_cache_hit_ratio",
+        "Cache hit ratio cached_tokens / prompt_tokens",
+        ["mode"],
+        buckets=(0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0),
+    )
 else:  # pragma: no cover
     REQUESTS = _NoopMetric()
     REQUEST_SECONDS = _NoopMetric()
@@ -93,6 +111,11 @@ else:  # pragma: no cover
     PREFILL_SECONDS = _NoopMetric()
     INFLIGHT = _NoopMetric()
     BACKEND_READY = _NoopMetric()
+    ACTIVE_REQUESTS = _NoopMetric()
+    PROMPT_TOKENS = _NoopMetric()
+    COMPLETION_TOKENS = _NoopMetric()
+    CACHED_TOKENS = _NoopMetric()
+    CACHE_HIT_RATIO = _NoopMetric()
 
 
 def observe_request(
@@ -132,3 +155,27 @@ def render() -> tuple[bytes, str] | None:
     except Exception:  # pragma: no cover - 指标异常不能拖垮代理
         logger.exception("failed to render metrics")
         return None
+
+
+def set_active_requests(mode: str, count: int) -> None:
+    if config.METRICS_ENABLED:
+        ACTIVE_REQUESTS.labels(mode).set(count)
+
+
+def observe_completion(
+    mode: str,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    cached_tokens: int | None,
+    cache_hit_ratio: float | None,
+) -> None:
+    if not config.METRICS_ENABLED:
+        return
+    if prompt_tokens:
+        PROMPT_TOKENS.labels(mode).inc(prompt_tokens)
+    if completion_tokens:
+        COMPLETION_TOKENS.labels(mode).inc(completion_tokens)
+    if cached_tokens:
+        CACHED_TOKENS.labels(mode).inc(cached_tokens)
+    if cache_hit_ratio is not None:
+        CACHE_HIT_RATIO.labels(mode).observe(cache_hit_ratio)

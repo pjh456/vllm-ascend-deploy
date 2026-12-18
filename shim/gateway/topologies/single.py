@@ -121,6 +121,7 @@ class SingleTopology:
         self, api: str, payload: dict, ctx: RequestContext
     ) -> AsyncIterator[OutputEvent]:
         req_data = dict(payload)
+        ctx.phase = "waiting_first_token"
         if ctx.capture is not None:
             req_data["return_token_ids"] = True
         gen = self.stream_single_response(api, req_data, ctx.request_id)

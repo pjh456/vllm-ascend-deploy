@@ -339,6 +339,7 @@ class PDTopology:
             origin_max_tokens = 16
 
         # ---- 阶段 1: P prefill, 取 kv_transfer_params ----
+        ctx.phase = "prefill"
         try:
             response = await self.send_prefill_request(api, req_data, request_id)
         except httpx.HTTPStatusError as exc:
@@ -357,6 +358,15 @@ class PDTopology:
             req_data["kv_transfer_params"] = kv_transfer_params
         prefiller_cached_tokens = extract_cached_tokens(response_json)
         ctx.reported_cached_tokens = prefiller_cached_tokens
+        p_usage = response_json.get("usage")
+        if isinstance(p_usage, dict):
+            if isinstance(p_usage.get("prompt_tokens"), int):
+                ctx.prompt_tokens = p_usage["prompt_tokens"]
+            p_details = p_usage.get("prompt_tokens_details")
+            if isinstance(p_details, dict) and isinstance(
+                p_details.get("cached_tokens"), int
+            ):
+                ctx.cached_tokens_reported = True
         logger.debug(
             "req=%s kv_transfer=%s prefill_usage=%s",
             request_id,
@@ -366,6 +376,7 @@ class PDTopology:
 
         # ---- 阶段 2: 预开 decode 流 (不变量 2): 失败可返回真实状态码 ----
         ctx.prefill_done_at = time.time()
+        ctx.phase = "decode"
         if ctx.capture is not None:
             # 调试用：让 decode 回传 token id。prefill 侧已在 build_prefill_request 剥掉。
             req_data["return_token_ids"] = True
@@ -506,6 +517,7 @@ class PDTopology:
                                 max_tokens_key,
                                 req_data[max_tokens_key],
                             )
+                            ctx.phase = "prefill"
                             resp = await self.send_prefill_request(api, req_data, request_id)
                             resp_json = resp.json()
                             kvtp = resp_json.get("kv_transfer_params") or {}
@@ -514,6 +526,16 @@ class PDTopology:
                                 req_data["kv_transfer_params"] = kvtp
                             reported_cached = extract_cached_tokens(resp_json)
                             ctx.reported_cached_tokens = reported_cached
+                            p_usage = resp_json.get("usage")
+                            if isinstance(p_usage, dict):
+                                if isinstance(p_usage.get("prompt_tokens"), int):
+                                    ctx.prompt_tokens = p_usage["prompt_tokens"]
+                                p_details = p_usage.get("prompt_tokens_details")
+                                if isinstance(p_details, dict) and isinstance(
+                                    p_details.get("cached_tokens"), int
+                                ):
+                                    ctx.cached_tokens_reported = True
+                            ctx.phase = "decode"
                             logger.info(
                                 "req=%s recomputed: retry %d, new prefill_usage=%s",
                                 request_id,

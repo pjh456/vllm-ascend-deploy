@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -74,6 +75,26 @@ def _size(name: str, default: int) -> int:
         match.group(2).lower()
     ]
     return int(float(match.group(1)) * scale)
+
+
+# --- 监控接口与事件生命周期 ---------------------------------------------------
+# 只读 /monitor/* 接口默认开启；设置 PD_MONITOR_TOKEN 后要求 Bearer 鉴权。
+MONITOR_ENABLED = _bool("PD_MONITOR", True)
+MONITOR_TOKEN = os.getenv("PD_MONITOR_TOKEN", "")
+MONITOR_HISTORY_SIZE = _int("PD_MONITOR_HISTORY_SIZE", 1024)
+MONITOR_EVENT_RING_SIZE = _int("PD_MONITOR_EVENT_RING_SIZE", 2048)
+MONITOR_SUBSCRIBER_QUEUE_SIZE = _int("PD_MONITOR_SUBSCRIBER_QUEUE_SIZE", 256)
+# 本地 spool：为空表示关闭（仅内存历史 + HTTP/SSE）；配置目录后启用 SQLite WAL。
+MONITOR_SPOOL_DIR = os.getenv("PD_MONITOR_SPOOL_DIR", "").strip()
+MONITOR_QUEUE_SIZE = _int("PD_MONITOR_QUEUE_SIZE", 8192)
+MONITOR_BATCH_SIZE = _int("PD_MONITOR_BATCH_SIZE", 200)
+MONITOR_FLUSH_INTERVAL_S = _float("PD_MONITOR_FLUSH_INTERVAL_S", 1.0)
+MONITOR_SPOOL_MAX_BYTES = _size("PD_MONITOR_SPOOL_MAX_BYTES", 64 * 1024 * 1024)
+MONITOR_SPOOL_MAX_EVENTS = _int("PD_MONITOR_SPOOL_MAX_EVENTS", 100000)
+MONITOR_SPOOL_TTL_S = _float("PD_MONITOR_SPOOL_TTL", 24 * 3600)
+MONITOR_MAX_EVENTS_PER_S = _float("PD_MONITOR_MAX_EVENTS_PER_S", 0.0)
+MONITOR_MAX_BYTES_PER_S = _float("PD_MONITOR_MAX_BYTES_PER_S", 0.0)
+MONITOR_DB_TIMEOUT_S = _float("PD_MONITOR_DB_TIMEOUT_S", 2.0)
 
 
 @dataclass
