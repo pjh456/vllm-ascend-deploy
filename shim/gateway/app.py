@@ -1,0 +1,601 @@
+"""统一推理网关：对外接口契约、请求生命周期、监控接口与响应中继。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import time
+from contextlib import asynccontextmanager
+from functools import wraps
+from typing import AsyncIterator
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
+
+from . import config, metrics
+from .capture import _TokenCapture, _maybe_record_repetition
+from .contracts import (
+    PASSTHROUGH_PATHS,
+    BackendUnavailable,
+    RequestContext,
+    Topology,
+    UpstreamHTTPError,
+    next_req_id,
+)
+from .sse import (
+    OutputEvent,
+    aclose_quietly,
+    encode_response_chunk,
+    extract_cached_tokens,
+    loads as json_loads,
+    strip_debug_fields,
+)
+
+logger = logging.getLogger("gateway")
+
+
+def setup_logging(log_level: str) -> None:
+    """双写: 日志文件 + stdout (容器 runtime 捕获 stdout -> docker logs)."""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    file_handler = logging.FileHandler(
+        os.environ.get("LB_PROXY_LOG_FILE", "/tmp/pd_proxy.log"), encoding="utf-8"
+    )
+    file_handler.setFormatter(fmt)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(fmt)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+    root.setLevel(logging.WARNING)
+    logging.getLogger("gateway").setLevel(getattr(logging, log_level.upper()))
+
+
+async def listen_for_disconnect(request: Request) -> None:
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            break
+
+
+def with_cancellation(handler_func):
+    @wraps(handler_func)
+    async def wrapper(*args, **kwargs):
+        request = kwargs["request"]
+        handler_task = asyncio.create_task(handler_func(*args, **kwargs))
+        cancellation_task = asyncio.create_task(listen_for_disconnect(request))
+        done, pending = await asyncio.wait(
+            [handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            # 等取消真正落地：release()/capture.finish()/上游流关闭都在 finally 里。
+            await asyncio.gather(*pending, return_exceptions=True)
+        if handler_task in done:
+            return handler_task.result()
+        return None
+
+    return wrapper
+
+
+def _error_payload(message: str, error_type: str, code: str) -> dict:
+    return {"error": {"message": message, "type": error_type, "code": code}}
+
+
+class Gateway:
+    def __init__(self, topology: Topology, cfg: config.GatewayConfig) -> None:
+        self.topology = topology
+        self.cfg = cfg
+        self.active_requests = 0
+        self.total_requests = 0
+
+    # ---- 生命周期 -----------------------------------------------------------
+    def build_app(self) -> FastAPI:
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI):
+            metrics.set_inflight(0)
+            for role in self.topology.backend_readiness():
+                metrics.set_backend_ready(role, False)
+            await self.topology.start()
+            logger.info(
+                "gateway up; mode=%s active_requests=%d", self.topology.name, self.active_requests
+            )
+            try:
+                yield
+            finally:
+                await self.topology.close()
+
+        app = FastAPI(lifespan=lifespan)
+
+        @app.post("/v1/completions")
+        @with_cancellation
+        async def handle_completions(request: Request):
+            return await self.handle_generation("/completions", request)
+
+        @app.post("/v1/chat/completions")
+        @with_cancellation
+        async def handle_chat_completions(request: Request):
+            return await self.handle_generation("/chat/completions", request)
+
+        @app.get("/v1/models")
+        async def handle_models(request: Request):
+            return await self.handle_models(request)
+
+        @app.get("/healthcheck")
+        @app.get("/health")
+        async def handle_health():
+            return self.build_health_response()
+
+        @app.get("/metrics")
+        async def handle_metrics():
+            rendered = metrics.render()
+            if rendered is None:
+                return JSONResponse(status_code=404, content={"error": "metrics disabled"})
+            payload, content_type = rendered
+            return Response(content=payload, media_type=content_type)
+
+        @app.post("/reset_prefix_cache")
+        async def handle_reset_prefix_cache(request: Request):
+            return await self.handle_reset_prefix_cache(request)
+
+        # 显式白名单透传：明确支持的后端原生接口，不做隐式 catch-all。
+        def passthrough_endpoint(path_template: str):
+            async def endpoint(request: Request):
+                return await self.handle_passthrough(request)
+
+            endpoint.__name__ = "passthrough_" + path_template.strip("/").replace("/", "_").replace(
+                "{rest:path}", "rest"
+            )
+            return endpoint
+
+        for path, methods in PASSTHROUGH_PATHS.exact_routes():
+            app.add_api_route(path, passthrough_endpoint(path), methods=list(methods))
+        for prefix, methods in PASSTHROUGH_PATHS.prefix_routes():
+            app.add_api_route(
+                prefix + "{rest:path}", passthrough_endpoint(prefix + "{rest:path}"), methods=list(methods)
+            )
+
+        return app
+
+    # ---- 健康/管理接口 ------------------------------------------------------
+    def build_health_response(self) -> JSONResponse:
+        readiness = self.topology.backend_readiness()
+        ready = self.topology.is_ready()
+        payload = {
+            "status": "ok" if ready else "degraded",
+            "mode": self.topology.name,
+            "backends": readiness,
+            "active_requests": self.active_requests,
+            "total_requests": self.total_requests,
+        }
+        payload.update(self.topology.healthcheck_fields())
+        return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+    async def handle_models(self, request: Request) -> Response:
+        request_id = next_req_id()
+        try:
+            content = await self.topology.fetch_models(request_id)
+            return Response(content=content, media_type="application/json")
+        except BackendUnavailable:
+            return JSONResponse(
+                status_code=503,
+                content={"error": "All backend instances failed to serve /v1/models"},
+            )
+
+    async def handle_reset_prefix_cache(self, request: Request) -> Response:
+        if config.RESET_TOKEN:
+            if request.headers.get("authorization", "") != f"Bearer {config.RESET_TOKEN}":
+                return JSONResponse(status_code=401, content={"error": "unauthorized"})
+        params = dict(request.query_params)
+        failures = await self.topology.reset_prefix_cache(params)
+        if failures:
+            return JSONResponse(status_code=500, content={"failed": failures})
+        return Response(status_code=200)
+
+    # ---- 透传接口 -----------------------------------------------------------
+    @staticmethod
+    def _passthrough_headers(request: Request) -> dict[str, str]:
+        hop_by_hop = {
+            "host",
+            "content-length",
+            "connection",
+            "transfer-encoding",
+            "keep-alive",
+            "upgrade",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+        }
+        headers = {
+            key: value
+            for key, value in request.headers.items()
+            if key.lower() not in hop_by_hop
+        }
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if api_key and "authorization" not in {k.lower() for k in headers}:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    async def handle_passthrough(self, request: Request) -> Response:
+        method = request.method.upper()
+        path = request.url.path
+        route = self.topology.route_passthrough(method, path)
+        if not route.supported:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        body = await request.body()
+        headers = self._passthrough_headers(request)
+        target = path + (f"?{request.url.query}" if request.url.query else "")
+        if route.aggregate == "all":
+            return await self._passthrough_all(method, target, body, headers, route.backends)
+        return await self._passthrough_first(method, target, body, headers, route.backends)
+
+    async def _passthrough_first(
+        self, method: str, target: str, body: bytes, headers: dict, roles: tuple[str, ...]
+    ) -> Response:
+        last_error: Exception | None = None
+        for role in roles:
+            backend = self.topology.backend_client(role)
+            try:
+                req = backend.client.build_request(method, target, content=body, headers=headers)
+                resp = await backend.client.send(req, stream=True)
+            except httpx.RequestError as exc:
+                last_error = exc
+                logger.warning("passthrough %s %s -> %s failed: %s", method, target, role, exc)
+                continue
+            if resp.status_code >= 500:
+                content = await resp.aread()
+                media_type = resp.headers.get("content-type", "application/json")
+                await resp.aclose()
+                last_error = UpstreamHTTPError(resp.status_code, content, media_type)
+                logger.warning(
+                    "passthrough %s %s -> %s HTTP %d", method, target, role, resp.status_code
+                )
+                continue
+            media_type = resp.headers.get("content-type")
+
+            async def stream_body(resp=resp) -> AsyncIterator[bytes]:
+                try:
+                    async for chunk in resp.aiter_bytes():
+                        yield chunk
+                finally:
+                    await resp.aclose()
+
+            return StreamingResponse(
+                stream_body(), status_code=resp.status_code, media_type=media_type
+            )
+        if isinstance(last_error, UpstreamHTTPError):
+            return Response(
+                content=last_error.content,
+                status_code=last_error.status_code,
+                media_type=last_error.media_type,
+            )
+        return JSONResponse(
+            status_code=502,
+            content=_error_payload(
+                f"Backend request failed: {last_error or 'no backend'}", "upstream_error", "backend_unavailable"
+            ),
+        )
+
+    async def _passthrough_all(
+        self, method: str, target: str, body: bytes, headers: dict, roles: tuple[str, ...]
+    ) -> Response:
+        async def call(role: str):
+            backend = self.topology.backend_client(role)
+            return await backend.client.request(method, target, content=body, headers=headers)
+
+        results = await asyncio.gather(*(call(role) for role in roles), return_exceptions=True)
+        failed = [role for role, res in zip(roles, results) if isinstance(res, Exception) or res.status_code >= 400]
+        if failed:
+            logger.warning("passthrough %s %s failed on %s", method, target, failed)
+            return JSONResponse(
+                status_code=502,
+                content=_error_payload(
+                    f"Backend passthrough failed on {','.join(failed)}",
+                    "upstream_error",
+                    "backend_unavailable",
+                ),
+            )
+        first = results[0]
+        return Response(
+            content=first.content,
+            status_code=first.status_code,
+            media_type=first.headers.get("content-type", "application/json"),
+        )
+
+    # ---- 生成请求 -----------------------------------------------------------
+    async def handle_generation(self, api: str, request: Request):
+        if not self.topology.is_ready():
+            logger.warning(
+                "%s rejected: backends not ready (%s)", api, self.topology.backend_readiness()
+            )
+            metrics.observe_request(api, False, 503, 0.0)
+            return JSONResponse(
+                status_code=503,
+                content=_error_payload(
+                    "Inference backends are starting; retry shortly",
+                    "server_error",
+                    "backends_not_ready",
+                ),
+            )
+        if config.MAX_INFLIGHT > 0 and self.active_requests >= config.MAX_INFLIGHT:
+            logger.warning(
+                "%s rejected: inflight %d >= limit %d",
+                api,
+                self.active_requests,
+                config.MAX_INFLIGHT,
+            )
+            metrics.observe_request(api, False, 429, 0.0)
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": "1"},
+                content=_error_payload(
+                    f"Proxy inflight limit ({config.MAX_INFLIGHT}) reached; retry shortly",
+                    "rate_limit_error",
+                    "too_many_requests",
+                ),
+            )
+        try:
+            req_body = await request.body()
+        except ClientDisconnect:
+            return Response(status_code=499)
+        if config.MAX_BODY_BYTES > 0 and len(req_body) > config.MAX_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content=_error_payload(
+                    f"Request body exceeds {config.MAX_BODY_BYTES} bytes",
+                    "invalid_request_error",
+                    "body_too_large",
+                ),
+            )
+        try:
+            req_data = json_loads(req_body)
+        except (ValueError, TypeError):
+            return JSONResponse(
+                status_code=400,
+                content=_error_payload(
+                    "Request body is not valid JSON", "invalid_request_error", "invalid_json"
+                ),
+            )
+        if not isinstance(req_data, dict):
+            return JSONResponse(
+                status_code=400,
+                content=_error_payload(
+                    "Request body must be a JSON object", "invalid_request_error", "invalid_json"
+                ),
+            )
+
+        stream_flag = bool(req_data.get("stream", False))
+        request_length = len(req_body)
+        request_id = (request.headers.get("x-request-id") or "").strip()[:200] or next_req_id()
+        self.active_requests += 1
+        self.total_requests += 1
+        metrics.set_inflight(self.active_requests)
+        request_start = time.time()
+        client_ip = (
+            (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else "-")
+        )
+        logger.info(
+            "req=%s ip=%s api=%s stream=%s bytes=%d",
+            request_id,
+            client_ip,
+            api,
+            stream_flag,
+            request_length,
+        )
+        capture = _TokenCapture(request_id, req_data, stream_flag) if config.CAPTURE_TOKEN_IDS else None
+        ctx = RequestContext(
+            request_id=request_id,
+            api=api,
+            stream=stream_flag,
+            started_at=request_start,
+            client_ip=client_ip,
+            request_bytes=request_length,
+            original_payload=req_data,
+            capture=capture,
+        )
+        released = False
+
+        async def finalize(status_label: str | None = None) -> None:
+            nonlocal released
+            if status_label is not None:
+                ctx.status_label = status_label
+            if released:
+                return
+            released = True
+            self.active_requests = max(0, self.active_requests - 1)
+            metrics.set_inflight(self.active_requests)
+
+            def _finish_observability() -> None:
+                if capture is not None:
+                    capture.finish(
+                        ctx.generated_text,
+                        ctx.completion_tokens,
+                        ctx.retry_count,
+                        ctx.reported_cached_tokens,
+                        time.time() - request_start,
+                        stream_flag,
+                    )
+                _maybe_record_repetition(
+                    request_id,
+                    req_data,
+                    ctx.generated_text,
+                    ctx.completion_tokens,
+                    ctx.retry_count,
+                    ctx.reported_cached_tokens,
+                )
+
+            # 抓取/结巴检测是同步 CPU+文件 IO，放线程里，别阻塞事件循环。
+            try:
+                await asyncio.shield(asyncio.to_thread(_finish_observability))
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("req=%s observability flush failed", request_id)
+
+            elapsed = time.time() - request_start
+            ttft = ctx.ttft
+            prefill_elapsed = ctx.prefill_elapsed
+            metrics.observe_request(
+                api, stream_flag, ctx.status_label, elapsed, ttft, prefill_elapsed
+            )
+            logger.info(
+                "req=%s ip=%s api=%s done: stream=%s status=%s tokens=%d retries=%d "
+                "reported_cached=%d prefill=%.2fs ttft=%.2fs elapsed=%.2fs",
+                request_id,
+                client_ip,
+                api,
+                stream_flag,
+                ctx.status_label,
+                ctx.completion_tokens,
+                ctx.retry_count,
+                ctx.reported_cached_tokens,
+                prefill_elapsed if prefill_elapsed is not None else 0.0,
+                ttft if ttft is not None else -1.0,
+                elapsed,
+            )
+
+        try:
+            events = await self.topology.open_generation(api, req_data, ctx)
+        except asyncio.CancelledError:
+            await finalize("499")
+            logger.warning("req=%s client cancelled; releasing", request_id)
+            raise
+        except UpstreamHTTPError as exc:
+            await finalize(str(exc.status_code))
+            return Response(
+                content=exc.content, status_code=exc.status_code, media_type=exc.media_type
+            )
+        except BackendUnavailable as exc:
+            await finalize("502")
+            return JSONResponse(
+                status_code=502,
+                content=_error_payload(exc.message, "upstream_error", exc.code),
+            )
+        except Exception:
+            logger.exception("req=%s upstream open failed", request_id)
+            await finalize("500")
+            return JSONResponse(
+                status_code=500,
+                content=_error_payload("Internal gateway error", "server_error", "internal_error"),
+            )
+
+        if not stream_flag:
+            try:
+                body = b"".join([chunk async for chunk in self._relay(events, ctx)])
+            except asyncio.CancelledError:
+                await finalize("499")
+                logger.warning("req=%s client cancelled; releasing", request_id)
+                raise
+            except Exception:
+                logger.exception("req=%s non-stream generation failed", request_id)
+                await finalize("502")
+                return JSONResponse(
+                    status_code=502,
+                    content=_error_payload(
+                        "Upstream stream failed before completion", "upstream_error", "stream_failed"
+                    ),
+                )
+            if not body:
+                await finalize("502")
+                return JSONResponse(
+                    status_code=502,
+                    content=_error_payload(
+                        "Upstream backend returned an empty response",
+                        "upstream_error",
+                        "empty_upstream_response",
+                    ),
+                )
+            await finalize("200")
+            return Response(content=body, media_type="application/json")
+
+        async def stream_body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in self._relay(events, ctx):
+                    yield chunk
+            except asyncio.CancelledError:
+                ctx.status_label = "499"
+                logger.warning("req=%s client cancelled; releasing", request_id)
+                raise
+            except Exception as exc:
+                ctx.status_label = "502"
+                logger.exception("req=%s upstream stream error", request_id)
+                yield encode_response_chunk(
+                    _error_payload(f"Upstream stream failed: {exc}", "upstream_error", "stream_failed"),
+                    True,
+                )
+                raise
+            finally:
+                await finalize()
+
+        return StreamingResponse(
+            stream_body(), media_type="text/event-stream; charset=utf-8"
+        )
+
+    async def _relay(
+        self, events: AsyncIterator[OutputEvent], ctx: RequestContext
+    ) -> AsyncIterator[bytes]:
+        try:
+            async for event in events:
+                if ctx.first_chunk_at is None:
+                    ctx.first_chunk_at = time.time()
+                if event.obj is None:
+                    raw = event.raw or b""
+                    yield raw + b"\n\n" if ctx.stream else raw
+                    continue
+                obj = event.obj
+                if ctx.capture is not None:
+                    ctx.capture.feed_obj(obj)
+                    strip_debug_fields(obj)
+                self._observe_chunk(ctx, obj)
+                yield encode_response_chunk(obj, ctx.stream)
+        finally:
+            await aclose_quietly(events)
+
+    @staticmethod
+    def _observe_chunk(ctx: RequestContext, obj: dict) -> None:
+        choices = obj.get("choices") or []
+        usage = obj.get("usage") or {}
+        if choices:
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            delta = choice.get("delta") or {}
+            message = choice.get("message") or {}
+            content = (
+                delta.get("content") or message.get("content") or choice.get("text") or ""
+            )
+            if content:
+                ctx.generated_text += content
+            if ctx.stream:
+                ctx.completion_tokens += 1
+            else:
+                ctx.completion_tokens += usage.get("completion_tokens", 0) or 0
+        cached = extract_cached_tokens(obj)
+        if cached > ctx.reported_cached_tokens:
+            ctx.reported_cached_tokens = cached
+
+
+def create_app(topology: Topology, cfg: config.GatewayConfig) -> FastAPI:
+    return Gateway(topology, cfg).build_app()
+
+
+def main(topology: Topology, cfg: config.GatewayConfig) -> None:
+    setup_logging(cfg.log_level)
+    # 关掉 uvicorn 的 access log：/healthcheck 每 5-15 秒一次会把日志刷满，
+    # 真正的请求生命周期日志由 gateway logger 输出（req=... prefill=... ttft=...）。
+    # graceful shutdown：滚动重启时给在途请求最多 30s 收尾。
+    uvicorn.run(
+        create_app(topology, cfg),
+        host=cfg.host,
+        port=cfg.port,
+        access_log=False,
+        timeout_graceful_shutdown=30,
+        timeout_keep_alive=30,
+        backlog=2048,
+    )

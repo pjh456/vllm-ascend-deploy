@@ -1,60 +1,104 @@
 #!/usr/bin/env python3
-"""Router 入口：按 ROUTER_IMPL 选择 PD proxy 实现。
-
-  pd        自研 P-first proxy（默认）：P 先 prefill，返回 kv_transfer_params，
-            D 再按参数去 P 拉 KV。
-  layerwise 官方 D-first layerwise proxy：D 先分配 block，把目的快照 POST 到
-            proxy 的 /v1/metaserver，proxy 再把参数转给 P，由 P 按层 push。
-
-compose 只传统一的单数参数（--prefiller-host/--prefiller-port/...），
-本脚本在 layerwise 模式下翻译成官方脚本要求的复数参数。
-"""
+"""Router 入口：按 ROUTER_IMPL 选择 gateway PD 拓扑或 layerwise proxy。"""
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 
 SHIM = os.path.dirname(os.path.abspath(__file__))
-PD_PROXY = f"{SHIM}/pd_proxy.py"
+if SHIM not in sys.path:
+    sys.path.insert(0, SHIM)
+
 LAYERWISE_PROXY = f"{SHIM}/load_balance_proxy_layerwise_server_example.py"
 
 PD_ALIASES = {"", "pd", "pfirst", "p-first"}
 LAYERWISE_ALIASES = {"layerwise", "d-first", "dfirst"}
 
-SINGULAR_TO_PLURAL = {
-    "--prefiller-host": "--prefiller-hosts",
-    "--prefiller-port": "--prefiller-ports",
-    "--decoder-host": "--decoder-hosts",
-    "--decoder-port": "--decoder-ports",
-}
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name) or default).strip()
 
 
-def translate(argv: list[str]) -> list[str]:
-    out: list[str] = []
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg in SINGULAR_TO_PLURAL:
-            if i + 1 >= len(argv):
-                sys.exit(f"{arg} 缺少参数值")
-            out.extend((SINGULAR_TO_PLURAL[arg], argv[i + 1]))
-            i += 2
-        else:
-            out.append(arg)
-            i += 1
-    return out
+def _env_int(name: str, default: int) -> int:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        sys.exit(f"环境变量 {name} 必须是整数: {raw!r}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    default_bind = _env("BIND_IP", "0.0.0.0")
+    parser = argparse.ArgumentParser(description="vLLM deployment gateway")
+    parser.add_argument("--host", default=_env("GATEWAY_HOST") or default_bind)
+    parser.add_argument("--port", type=int, default=_env_int("ROUTER_PORT", 8080))
+    parser.add_argument("--prefiller-host", default=default_bind)
+    parser.add_argument("--prefiller-port", type=int, default=_env_int("P_PORT", 8100))
+    parser.add_argument("--decoder-host", default=default_bind)
+    parser.add_argument("--decoder-port", type=int, default=_env_int("D_PORT", 8200))
+    parser.add_argument("--max-retries", type=int, default=3)
+    parser.add_argument("--retry-delay", type=float, default=0.001)
+    parser.add_argument("--prefill-retry-delay", type=float, default=0.001)
+    parser.add_argument("--backend-check-interval", type=float, default=15.0)
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+    )
+    return parser.parse_args(argv)
 
 
 def main() -> None:
-    impl = os.environ.get("ROUTER_IMPL", "pd").strip().lower()
-    argv = sys.argv[1:]
-    if impl in PD_ALIASES:
-        target, args = PD_PROXY, argv
-    elif impl in LAYERWISE_ALIASES:
-        target, args = LAYERWISE_PROXY, translate(argv)
-    else:
+    args = parse_args()
+    from gateway import app as gateway_app
+    from gateway.config import GatewayConfig
+
+    cfg = GatewayConfig(
+        host=args.host,
+        port=args.port,
+        max_retries=args.max_retries,
+        retry_delay=args.retry_delay,
+        prefill_retry_delay=args.prefill_retry_delay,
+        backend_check_interval=args.backend_check_interval,
+        log_level=args.log_level,
+    )
+    impl = _env("ROUTER_IMPL", "pd").lower()
+    if impl in LAYERWISE_ALIASES:
+        argv = [
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--prefiller-hosts",
+            args.prefiller_host,
+            "--prefiller-ports",
+            str(args.prefiller_port),
+            "--decoder-hosts",
+            args.decoder_host,
+            "--decoder-ports",
+            str(args.decoder_port),
+            "--max-retries",
+            str(args.max_retries),
+            "--retry-delay",
+            str(args.retry_delay),
+        ]
+        os.execv(sys.executable, [sys.executable, LAYERWISE_PROXY, *argv])
+    if impl not in PD_ALIASES:
         sys.exit(f"ROUTER_IMPL 只能是 pd 或 layerwise: {impl!r}")
-    os.execv(sys.executable, [sys.executable, target, *args])
+
+    from gateway.topologies.pd import PDTopology
+
+    topology = PDTopology(
+        cfg,
+        args.prefiller_host,
+        args.prefiller_port,
+        args.decoder_host,
+        args.decoder_port,
+    )
+    gateway_app.main(topology, cfg)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ from typing import AsyncIterator
 from . import config
 from .sse import dumps_bytes, loads, sanitize_sse_event, strip_debug_fields
 
-logger = logging.getLogger("pd_proxy.capture")
+logger = logging.getLogger("gateway.capture")
 
 _REPETITION_ALLOW = frozenset(
     {
@@ -197,6 +197,11 @@ class _TokenCapture:
                 break
             event, self.buf = self.buf[:idx], self.buf[idx + 2 :]
             self._event(event)
+
+    def feed_obj(self, obj: dict) -> None:
+        """Consume an already-decoded response chunk (gateway relay path)."""
+        if isinstance(obj, dict):
+            self._apply(obj)
 
     def _event(self, event: bytes) -> None:
         payload = None

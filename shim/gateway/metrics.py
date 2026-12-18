@@ -9,7 +9,7 @@ import logging
 
 from . import config
 
-logger = logging.getLogger("pd_proxy.metrics")
+logger = logging.getLogger("gateway.metrics")
 
 try:  # pragma: no cover - 部署镜像里有，本地/精简镜像可能没有
     from prometheus_client import (

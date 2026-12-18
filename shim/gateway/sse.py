@@ -1,14 +1,13 @@
-"""SSE / JSON 流编解码。
+"""SSE / JSON 流编解码与统一事件类型。
 
 这里只做与框架无关的纯函数，方便单独测试；FastAPI 依赖不进入本模块。
-
-优先用 orjson（镜像自带，解析 200k prompt 的 JSON 比标准库快数倍），
-本地/精简镜像没有时自动回退到标准库。
+优先用 orjson（镜像自带），缺失时自动回退标准库。
 """
 from __future__ import annotations
 
 import json as _json
 import logging
+from dataclasses import dataclass
 from typing import AsyncIterator
 
 try:  # pragma: no cover - orjson 在部署镜像里存在，本地可能没有
@@ -16,7 +15,19 @@ try:  # pragma: no cover - orjson 在部署镜像里存在，本地可能没有
 except ImportError:  # pragma: no cover
     _orjson = None
 
-logger = logging.getLogger("pd_proxy.sse")
+logger = logging.getLogger("gateway.sse")
+
+
+@dataclass
+class OutputEvent:
+    """拓扑适配器交给 gateway 中继层的客户端可见事件。
+
+    obj: 已解析的 JSON 响应块（gateway 负责重新编码与观测）
+    raw: 无法解析/无需解析的原始内容（SSE 注释、[DONE]、非法 JSON 等）
+    """
+
+    obj: dict | None = None
+    raw: bytes | None = None
 
 
 def loads(data: bytes | str):
@@ -64,7 +75,7 @@ async def iter_stream_events(
 
 
 def event_payload(event: bytes, is_sse: bool) -> bytes | None:
-    """取 SSE 事件的 data 载荷；``[DONE]``/注释/非 data 行返回 None（原样转发）。"""
+    """取 SSE 事件的 data 载荷；``[DONE]``/注释/非 data 行返回 None。"""
     if not is_sse:
         return event.strip() or None
     payload = None
@@ -77,13 +88,36 @@ def event_payload(event: bytes, is_sse: bool) -> bytes | None:
     return payload
 
 
+async def iter_output_events(
+    gen: AsyncIterator[bytes], stream_flag: bool
+) -> AsyncIterator[OutputEvent]:
+    """把上游原始字节流解码成统一的 OutputEvent 流。
+
+    所有拓扑共用同一解码规则，保证非法 JSON、SSE 注释、[DONE] 的透传行为一致。
+    """
+    async for event, is_sse in iter_stream_events(gen, stream_flag):
+        payload = event_payload(event, is_sse)
+        if payload is None:
+            yield OutputEvent(raw=event)
+            continue
+        try:
+            obj = loads(payload)
+        except (ValueError, TypeError):
+            yield OutputEvent(raw=event)
+            continue
+        if not isinstance(obj, dict):
+            yield OutputEvent(raw=event)
+            continue
+        yield OutputEvent(obj=obj)
+
+
 def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     chunk = dumps_bytes(chunk_json)
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
 
 
 def extract_cached_tokens(response_json: dict) -> int:
-    """取 P 响应的 usage.prompt_tokens_details.cached_tokens, 取不到为 0."""
+    """取 usage.prompt_tokens_details.cached_tokens, 取不到为 0."""
     usage = response_json.get("usage") or {}
     details = usage.get("prompt_tokens_details") or {}
     cached = details.get("cached_tokens")

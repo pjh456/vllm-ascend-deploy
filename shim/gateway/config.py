@@ -1,10 +1,6 @@
-"""集中配置：环境变量在进程启动时读取一次，命令行参数单独解析。
-
-只依赖标准库，方便脱离 FastAPI/httpx 做单元测试。
-"""
+"""网关配置：环境变量在进程启动时读取一次，命令行参数由入口解析。"""
 from __future__ import annotations
 
-import argparse
 import os
 from dataclasses import dataclass
 
@@ -18,7 +14,12 @@ def _float(name: str, default: float) -> float:
 
 
 def _bool(name: str, default: bool) -> bool:
-    return os.getenv(name, "1" if default else "0").strip().lower() in {"1", "true", "yes", "on"}
+    return os.getenv(name, "1" if default else "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
 # --- 请求编排 ---------------------------------------------------------------
@@ -62,14 +63,25 @@ REPETITION_STORE_PROMPT = _bool("PD_REPETITION_STORE_PROMPT", False)
 REPETITION_SCAN_CHARS = _int("PD_REPETITION_SCAN_CHARS", 4000)
 
 
+def _size(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?$", raw, re.I)
+    if not match:
+        raise ValueError(f"{name} 大小格式非法: {raw!r}")
+    scale = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[
+        match.group(2).lower()
+    ]
+    return int(float(match.group(1)) * scale)
+
+
 @dataclass
-class Args:
+class GatewayConfig:
+    """单个 gateway 实例的运行参数。"""
+
     host: str = "0.0.0.0"
     port: int = 8080
-    prefiller_host: str = "127.0.0.1"
-    prefiller_port: int = 8100
-    decoder_host: str = "127.0.0.1"
-    decoder_port: int = 8200
     max_retries: int = 3
     retry_delay: float = 0.001
     # Prefill retries must wait out an in-flight KV publication (-3007
@@ -77,39 +89,3 @@ class Args:
     prefill_retry_delay: float = 0.001
     backend_check_interval: float = 15.0
     log_level: str = "INFO"
-
-
-_args: Args | None = None
-
-
-def parse_args(argv: list[str] | None = None) -> Args:
-    parser = argparse.ArgumentParser(description="qwen36 1P1D PD-disaggregated proxy")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--prefiller-host", default="127.0.0.1")
-    parser.add_argument("--prefiller-port", type=int, default=8100)
-    parser.add_argument("--decoder-host", default="127.0.0.1")
-    parser.add_argument("--decoder-port", type=int, default=8200)
-    parser.add_argument("--max-retries", type=int, default=3)
-    parser.add_argument("--retry-delay", type=float, default=0.001)
-    parser.add_argument("--prefill-retry-delay", type=float, default=0.001)
-    parser.add_argument(
-        "--backend-check-interval",
-        type=float,
-        default=15.0,
-        help="Backend /health polling interval in seconds (15s once both are ready)",
-    )
-    parser.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
-    )
-    ns = parser.parse_args(argv)
-    return Args(**vars(ns))
-
-
-def get_args() -> Args:
-    global _args
-    if _args is None:
-        _args = parse_args()
-    return _args
