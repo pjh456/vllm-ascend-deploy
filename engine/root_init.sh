@@ -15,7 +15,7 @@
 #      要读它，非 root 直接读宿主机挂载会报 "Failed to open file:/etc/hccn.conf"
 #      -> status 503900。
 #   6. 建 /home/vllm（CANN 日志 ~/ascend/log 的父目录，否则 [LOG_WARNING]）
-#      和 /var/log/memfabric_hybrid（MemCache ptracer，否则 errno 13）。
+#      和 /var/log/memfabric_hybrid、/var/log/memcache_hybrid（MemCache ptracer/日志，否则 errno 13）。
 #   7. 宿主机 bind 的缓存/抓包目录：首次从 root 切换时改属主 + 补 group rwX，
 #      之后只补 group rwX；这样旧 root 缓存可直接复用，部署用户也能清理。
 #   8. 宿主机 bind 的 /dev/hugepages（2M hugetlbfs）权限兜底：宿主机可用
@@ -139,9 +139,9 @@ if [[ "$(id -u)" == "0" ]]; then
   # 账号 home 目录：CANN 日志按 passwd home 拼 ~/ascend/log。
   mkdir -p /home/vllm/ascend/log
   chown -R "${ENGINE_UID}:${ENGINE_GID}" /home/vllm
-  # MemCache/Memfabric ptracer 日志目录：非 root 无法在 /var/log 下新建。
-  mkdir -p /var/log/memfabric_hybrid
-  chown -R "${ENGINE_UID}:${ENGINE_GID}" /var/log/memfabric_hybrid
+  # MemCache/Memfabric ptracer 与本地日志目录：非 root 无法在 /var/log 下新建。
+  mkdir -p /var/log/memfabric_hybrid /var/log/memcache_hybrid/logs /var/log/memcache_hybrid/ptrace
+  chown -R "${ENGINE_UID}:${ENGINE_GID}" /var/log/memfabric_hybrid /var/log/memcache_hybrid
   # MemCache host_shm 大页目录：宿主机可预配 uid/gid/mode；这里幂等兜底，
   # 失败不阻断启动（宿主机权限正确即可），真正不可写时由 MemFabric 报错。
   if [[ -d /dev/hugepages ]] && is_mountpoint /dev/hugepages; then
