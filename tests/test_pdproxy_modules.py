@@ -1,4 +1,4 @@
-"""pdproxy 纯函数模块的回归测试（不依赖 FastAPI/httpx）。
+"""gateway 纯函数模块的回归测试（不依赖 FastAPI/httpx）。
 
 覆盖 SSE 块边界、usage 合并、输出捕获的计数/尾部偏移——这些都是压测里
 最容易“静默错”的地方。
@@ -13,8 +13,8 @@ SHIM = Path(__file__).resolve().parents[1] / "shim"
 if str(SHIM) not in sys.path:
     sys.path.insert(0, str(SHIM))
 
-from pdproxy import sse  # noqa: E402
-from pdproxy.capture import _capture_flags  # noqa: E402
+from gateway import sse  # noqa: E402
+from gateway.capture import _capture_flags  # noqa: E402
 
 
 async def _fake_stream(chunks):
