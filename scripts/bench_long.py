@@ -64,7 +64,11 @@ import sys
 import threading
 import time
 
-import requests
+try:
+    import requests
+except ImportError:  # pragma: no cover - deploy host has requests
+    requests = None
+_HTTP_ERRORS = (requests.HTTPError,) if requests is not None else ()
 
 # A 256-word pool: high entropy over thousands of body tokens, still English so
 # the tokenizer density is close to prose (~4 chars/token).
@@ -85,8 +89,10 @@ clock pulse frame phase cycle rhythm tempo cadence meter scale chord tone node
 _LOCAL = threading.local()
 
 
-def session() -> requests.Session:
+def session() -> "requests.Session":
     """One requests Session per worker thread; same env bypass as bench.py."""
+    if requests is None:
+        raise RuntimeError("requests is required to run bench_long")
     sess = getattr(_LOCAL, "sess", None)
     if sess is None:
         sess = requests.Session()
@@ -174,7 +180,7 @@ def one_request(
                 if ttft is None:
                     ttft = time.perf_counter() - start
                 chunks += 1
-    except requests.HTTPError as exc:
+    except _HTTP_ERRORS as exc:
         return {
             "ok": False,
             "status": status,

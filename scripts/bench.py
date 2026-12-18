@@ -16,7 +16,10 @@ import json
 import random
 import time
 
-import requests
+try:
+    import requests
+except ImportError:  # pragma: no cover - deploy host has requests
+    requests = None
 
 SAMPLE_TEXT = (
     "The quick brown fox jumps over the lazy dog while the deployment keeps "
@@ -25,25 +28,42 @@ SAMPLE_TEXT = (
 
 # 宿主机 shell 常带 http_proxy，而 no_proxy 的 CIDR（100.64.0.0/10）requests
 # 不支持，会把本地端点也送进代理并拿到 503。被测端点一律直连。
-SESSION = requests.Session()
-SESSION.trust_env = False
+SESSION = requests.Session() if requests is not None else None
+if SESSION is not None:
+    SESSION.trust_env = False
+_COUNT_ERRORS = (
+    ((requests.RequestException,) if requests is not None else ())
+    + (ValueError, KeyError)
+)
 
 
 def build_prompt(
-    base_url: str, model: str, target_tokens: int, timeout: float, tag: str = ""
+    base_url: str,
+    model: str,
+    target_tokens: int,
+    timeout: float,
+    tag: str = "",
+    session=None,
 ) -> str:
     """Grow a synthetic prompt until the server tokenizer reports the target size."""
     text = f"{tag} {SAMPLE_TEXT}" if tag else SAMPLE_TEXT
     for _ in range(64):
-        n = count_tokens(base_url, model, text, timeout)
+        n = count_tokens(base_url, model, text, timeout, session=session)
         if n >= target_tokens:
-            return fit_prompt(base_url, model, text, target_tokens, timeout)
+            return fit_prompt(base_url, model, text, target_tokens, timeout, session=session)
         text = text + text
     return text
 
 
-def fit_prompt(base_url: str, model: str, text: str, target_tokens: int, timeout: float) -> str:
-    tokens = count_tokens(base_url, model, text, timeout)
+def fit_prompt(
+    base_url: str,
+    model: str,
+    text: str,
+    target_tokens: int,
+    timeout: float,
+    session=None,
+) -> str:
+    tokens = count_tokens(base_url, model, text, timeout, session=session)
     if tokens <= 0:
         return text
     chars_per_token = len(text) / tokens
@@ -51,19 +71,29 @@ def fit_prompt(base_url: str, model: str, text: str, target_tokens: int, timeout
     return text[: max(approx, 1)]
 
 
-def count_tokens(base_url: str, model: str, text: str, timeout: float) -> int:
+def count_tokens(
+    base_url: str, model: str, text: str, timeout: float, session=None
+) -> int:
+    sess = session or SESSION
     try:
-        resp = SESSION.post(
+        resp = sess.post(
             f"{base_url}/tokenize", json={"model": model, "prompt": text}, timeout=timeout
         )
         resp.raise_for_status()
         return int(resp.json()["count"])
-    except (requests.RequestException, ValueError, KeyError):
+    except _COUNT_ERRORS:
         # Rough fallback: 4 characters per token.
         return max(len(text) // 4, 1)
 
 
-def one_request(base_url: str, model: str, prompt: str, output_len: int, timeout: float) -> dict:
+def one_request(
+    base_url: str,
+    model: str,
+    prompt: str,
+    output_len: int,
+    timeout: float,
+    session=None,
+) -> dict:
     payload = {
         "model": model,
         "prompt": prompt,
@@ -78,7 +108,8 @@ def one_request(base_url: str, model: str, prompt: str, output_len: int, timeout
     stamps: list[float] = []
     prompt_tokens = 0
     completion_tokens = 0
-    with SESSION.post(
+    sess = session or SESSION
+    with sess.post(
         f"{base_url}/v1/completions", json=payload, stream=True, timeout=timeout
     ) as resp:
         resp.raise_for_status()
@@ -203,7 +234,11 @@ def main() -> int:
         "ttft_ms_p90": round(pct(ttfts, 0.9), 2),
         "tpot_ms_p50": round(pct(tpots, 0.5), 2),
         "tpot_ms_p90": round(pct(tpots, 0.9), 2),
-        "decode_tokens_per_s_per_seq": round(1e3 / pct(tpots, 0.5), 2) if tpots else None,
+        "decode_tokens_per_s_per_seq": (
+            round(1e3 / pct(tpots, 0.5), 2)
+            if tpots and pct(tpots, 0.5) > 0
+            else None
+        ),
         # Speculative decoding ships a whole accepted run per step, so one SSE
         # chunk is one engine step, not one token.
         "chunk_ms_p50": round(pct(itls, 0.5), 2),

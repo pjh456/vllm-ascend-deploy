@@ -40,10 +40,7 @@ def run_retry(cmd: list[str], attempts: int = 60, delay: float = 2.0) -> str:
     raise RuntimeError(f"{' '.join(cmd)} failed after {attempts} attempts: {last}")
 
 
-def cpu_node_map() -> tuple[dict[int, int], dict[int, list[int]]]:
-    out, rc = run(["lscpu", "-e=CPU,NODE"])
-    if rc != 0:
-        raise RuntimeError("lscpu -e=CPU,NODE failed")
+def parse_lscpu_output(out: str) -> tuple[dict[int, int], dict[int, list[int]]]:
     cpu_to_node: dict[int, int] = {}
     node_to_cpus: dict[int, list[int]] = defaultdict(list)
     for line in out.splitlines():
@@ -58,8 +55,14 @@ def cpu_node_map() -> tuple[dict[int, int], dict[int, list[int]]]:
     return cpu_to_node, node_to_cpus
 
 
-def topo_affinity() -> dict[int, list[int]]:
-    out = run_retry(["npu-smi", "info", "-t", "topo"])
+def cpu_node_map() -> tuple[dict[int, int], dict[int, list[int]]]:
+    out, rc = run(["lscpu", "-e=CPU,NODE"])
+    if rc != 0:
+        raise RuntimeError("lscpu -e=CPU,NODE failed")
+    return parse_lscpu_output(out)
+
+
+def parse_topo_output(out: str) -> dict[int, list[int]]:
     affinity: dict[int, list[int]] = {}
     for line in out.splitlines():
         if not line.startswith("NPU"):
@@ -84,9 +87,16 @@ def topo_affinity() -> dict[int, list[int]]:
     return affinity
 
 
-def build_pools() -> dict[int, list[int]]:
-    cpu_to_node, node_to_cpus = cpu_node_map()
-    affinity = topo_affinity()
+def topo_affinity() -> dict[int, list[int]]:
+    out = run_retry(["npu-smi", "info", "-t", "topo"])
+    return parse_topo_output(out)
+
+
+def build_pools_from_affinity(
+    cpu_to_node: dict[int, int],
+    node_to_cpus: dict[int, list[int]],
+    affinity: dict[int, list[int]],
+) -> dict[int, list[int]]:
     numa_ids = sorted(node_to_cpus)
     raw_pools: dict[int, list[int]] = {}
     for npu, base in affinity.items():
@@ -114,9 +124,15 @@ def build_pools() -> dict[int, list[int]]:
     return pools
 
 
-def sq_irqs() -> set[str]:
+def build_pools() -> dict[int, list[int]]:
+    cpu_to_node, node_to_cpus = cpu_node_map()
+    affinity = topo_affinity()
+    return build_pools_from_affinity(cpu_to_node, node_to_cpus, affinity)
+
+
+def sq_irqs(path: str = "/proc/interrupts") -> set[str]:
     irqs: set[str] = set()
-    with open("/proc/interrupts", encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for line in f:
             if "sq_send_trigger_irq" in line:
                 irq = line.split(":", 1)[0].strip()
