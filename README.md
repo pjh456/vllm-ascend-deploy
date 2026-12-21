@@ -1,5 +1,7 @@
 # vLLM Ascend 单机部署骨架
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/pjh456/vllm-ascend-deploy/blob/main/LICENSE)
+
 基于 Docker Compose 的 vLLM Ascend 单机部署骨架，面向 8 卡 Ascend 910B，支持 **PD（Prefill / Decode 分离）** 与 **single（单实例聚合）** 两种部署模式。两种模式都通过统一的 `router`（gateway）容器暴露 OpenAI 兼容 API，并共用一套配置校验、健康检查、日志监控与性能诊断工具。
 
 设计目标：一进程一容器、环境变量驱动启动参数、事件驱动健康检查、主机配置与仓库分离。
@@ -107,4 +109,4 @@ make test                    # 等价于 python -m pytest -q tests
 
 ## License
 
-本项目使用 MIT License，详见 `LICENSE`。
+本项目使用 MITNC-1.0（MIT + NO CLAUDE License），详见 `LICENSE`。
