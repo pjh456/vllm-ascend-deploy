@@ -235,3 +235,214 @@ def test_mmc_single_and_preempt_rules(tmp_path):
     assert rules.check_preempt_offload(real, "pd", str(conf), 4, host) == []
     errors = rules.check_preempt_offload(_base_env(MMC_SHM_SIZE="100g"), "pd", str(conf), 4, host)
     assert len(errors) == 2 and "PreemptOffload" in errors[0]
+
+
+def _qwen4_model_config(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir(exist_ok=True)
+    layer_types = [
+        "full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)
+    ]
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_exp",
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "layer_types": layer_types,
+                    "head_dim": 256,
+                    "num_key_value_heads": 2,
+                    "mtp_num_hidden_layers": 1,
+                    "mtp": {"layer_types": ["full_attention"]},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(model)
+
+
+def _hisparse_env(tmp_path, **overrides):
+    real = _base_env(
+        MODEL=_qwen4_model_config(tmp_path),
+        COMMON_MAX_MODEL_LEN="307200",
+        COMMON_BLOCK_SIZE="512",
+        SPEC_TOKENS="3",
+        DATTENTION="x",
+    )
+    real.pop("DATTENTION")
+    real.update(
+        {
+            "D_ATTENTION_CONFIG": "@/opt/vllm/hosts/h/attention-d.json",
+            "P_ATTENTION_CONFIG": "",
+            "P_KV_TRANSFER_CONFIG": "@/opt/vllm/hosts/h/kv-p.json",
+            "D_KV_TRANSFER_CONFIG": "@/opt/vllm/hosts/h/kv-d.json",
+        }
+    )
+    real.update(overrides)
+    return real
+
+
+def _hisparse_kv_files(tmp_path, *, host_pool_gib=4, order="his", layerwise=False):
+    conf = tmp_path / "conf"
+    _write(
+        tmp_path / "hosts/h/attention-d.json",
+        json.dumps({"hisparse_config": {"eager_host_mirror": True}}),
+    )
+    mc_p = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "kv_port": "28000",
+        "kv_connector_extra_config": {
+            "transfer_backend": "memfabric",
+            "use_layerwise": False,
+            "memfabric_transfer_protocol": "sdma",
+            "prefill": {"tp_size": 4},
+            "decode": {"tp_size": 4},
+        },
+    }
+    mc_d = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_consumer",
+        "kv_port": "28100",
+        "kv_connector_extra_config": {
+            "transfer_backend": "memfabric",
+            "use_layerwise": layerwise,
+            "memfabric_transfer_protocol": "sdma",
+            "prefill": {"tp_size": 4},
+            "decode": {"tp_size": 4},
+        },
+    }
+    his = {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": host_pool_gib},
+    }
+    kvp = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_producer",
+        "engine_id": "0",
+        "kv_connector_extra_config": {"connectors": [mc_p]},
+    }
+    kvd = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_consumer",
+        "engine_id": "1",
+        "kv_connector_extra_config": {
+            "connectors": [his, mc_d] if order == "his" else [mc_d, his]
+        },
+    }
+    _write(conf / "kv-p.json", json.dumps(kvp))
+    _write(conf / "kv-d.json", json.dumps(kvd))
+    return conf, kvp, kvd
+
+
+def test_pd_hisparse_valid_and_host_pool_lower_bound(tmp_path):
+    conf, _, _ = _hisparse_kv_files(tmp_path, host_pool_gib=4)
+    real = _hisparse_env(tmp_path)
+    host = Host(root=str(tmp_path))
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path), tp=4, fs=host
+    )
+    assert errs == []
+    # 307200 @ block512 + MTP3 的 planner 下限约 2.08 GiB/rank
+    conf2, _, _ = _hisparse_kv_files(tmp_path / "low", host_pool_gib=2)
+    host2 = Host(root=str(tmp_path / "low"))
+    real2 = _hisparse_env(tmp_path / "low")
+    errs2 = rules.check_pd_hisparse(
+        real2, "pd", str(conf2), root=str(tmp_path / "low"), tp=4, fs=host2
+    )
+    assert any("host_pool_gib=2 低于启动下限" in e for e in errs2)
+
+
+def test_pd_hisparse_rejects_order_attention_roles_and_bad_keys(tmp_path):
+    # HiSparse 顺序错误
+    conf, _, _ = _hisparse_kv_files(tmp_path / "order", order="moon")
+    real = _hisparse_env(tmp_path / "order")
+    host = Host(root=str(tmp_path / "order"))
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "order"), tp=4, fs=host
+    )
+    assert any("HiSparseConnector 必须排在 MooncakeConnectorV2 之前" in e for e in errs)
+
+    # D_ATTENTION_CONFIG 缺失 / P 侧启用 hisparse
+    conf, _, _ = _hisparse_kv_files(tmp_path / "att")
+    host = Host(root=str(tmp_path / "att"))
+    real = _hisparse_env(tmp_path / "att", D_ATTENTION_CONFIG="")
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "att"), tp=4, fs=host
+    )
+    assert any("必须设置 D_ATTENTION_CONFIG" in e for e in errs)
+
+    p_att = tmp_path / "att/hosts/h/p-att.json"
+    _write(p_att, json.dumps({"hisparse_config": {"eager_host_mirror": True}}))
+    real = _hisparse_env(
+        tmp_path / "att", P_ATTENTION_CONFIG="@/opt/vllm/hosts/h/p-att.json"
+    )
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "att"), tp=4, fs=host
+    )
+    assert any("P_ATTENTION_CONFIG" in e and "不应启用" in e for e in errs)
+
+    # 非法键 / 非法协议 / layerwise / P 有 HiSparse
+    conf, kvp, kvd = _hisparse_kv_files(tmp_path / "key")
+    kvd["kv_connector_extra_config"]["connectors"][1]["kv_connector_extra_config"][
+        "memfabric_host_staging"
+    ] = True
+    kvd["kv_connector_extra_config"]["connectors"][1]["kv_connector_extra_config"][
+        "memfabric_transfer_protocol"
+    ] = "host_tcp"
+    kvp["kv_connector_extra_config"]["connectors"].append(
+        {"kv_connector": "HiSparseConnector", "kv_role": "kv_producer"}
+    )
+    _write(conf / "kv-p.json", json.dumps(kvp))
+    _write(conf / "kv-d.json", json.dumps(kvd))
+    host = Host(root=str(tmp_path / "key"))
+    real = _hisparse_env(tmp_path / "key")
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "key"), tp=4, fs=host
+    )
+    assert any("memfabric_host_staging" in e for e in errs)
+    assert any("memfabric_transfer_protocol" in e for e in errs)
+    assert any("kv-p.json（producer）不应包含 HiSparseConnector" in e for e in errs)
+
+    conf, _, _ = _hisparse_kv_files(tmp_path / "lw", layerwise=True)
+    host = Host(root=str(tmp_path / "lw"))
+    real = _hisparse_env(tmp_path / "lw")
+    errs = rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "lw"), tp=4, fs=host
+    )
+    assert any("use_layerwise=false" in e for e in errs)
+
+
+def test_pd_hisparse_accepts_inline_attention_and_skips_non_hisparse(tmp_path):
+    conf, _, _ = _hisparse_kv_files(tmp_path / "inline")
+    real = _hisparse_env(
+        tmp_path / "inline",
+        D_ATTENTION_CONFIG=json.dumps({"hisparse_config": {"eager_host_mirror": True}}),
+    )
+    host = Host(root=str(tmp_path / "inline"))
+    assert rules.check_pd_hisparse(
+        real, "pd", str(conf), root=str(tmp_path / "inline"), tp=4, fs=host
+    ) == []
+
+    conf_plain = tmp_path / "plain/conf"
+    kvd = {
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                }
+            ]
+        },
+    }
+    _write(conf_plain / "kv-d.json", json.dumps(kvd))
+    host_plain = Host(root=str(tmp_path / "plain"))
+    real_plain = _base_env(MODEL=str(tmp_path / "plain/model"))
+    assert rules.check_pd_hisparse(
+        real_plain, "pd", str(conf_plain), root=str(tmp_path / "plain"), tp=4, fs=host_plain
+    ) == []

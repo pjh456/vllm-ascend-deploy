@@ -41,7 +41,8 @@ Makefile 的 compose 调用还会先加载 `versions.env`，再加载 `hosts/<ho
 - `P_` / `D_` / `S_` 同名键覆盖 `COMMON_` 键。
 - 不以上述前缀开头的变量仅作为配置，不生成参数。
 - 无法通过名称推导的参数需要显式映射：`TP`、`SERVED_NAME`、`PREFIX_RETENTION`、`TOOL_PARSER`、`CHAT_TEMPLATE_KWARGS`、`MODEL_LOADER_CONFIG`、`ENABLE_EP`。
-- `NPUS`、`CAPTURE_MODE`、`PREFILL_CAPTURE_TOKENS`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`EXTRA_PIP_PACKAGES` 仅供脚本使用，不生成参数。
+- `NPUS`、`CAPTURE_MODE`、`PREFILL_CAPTURE_TOKENS`、`COMPILATION_CONFIG`、`SPEC_TOKENS`、`SPEC_METHOD`、`SPEC_ENFORCE_EAGER`、`SPEC_INDEX_SHARE`、`EXTRA_PIP_PACKAGES` 仅供脚本使用，不生成参数。
+- 投机解码由脚本统一拼装：`DRAFT` 非空时为外部 draft（`--speculative-config` 含 `method/model/num_speculative_tokens`）；`DRAFT` 为空且 `SPEC_TOKENS>0` 时为模型原生 MTP（`method` 默认 `qwen3_5_mtp`，并带 `enforce_eager` 与 `index_share_for_mtp_iteration`）。P/D/single 使用同一规则，按前缀覆盖 `SPEC_*`（`P_SPEC_METHOD` 等）；`SPEC_METHOD=dflash*` 且 `DRAFT` 为空会直接报错。PD 下 P/D 必须使用相同的 speculative 配置。
 - `compilation-config` 由脚本生成（V2 runner 新字段），不再手写已弃用的 `cudagraph_capture_sizes`：
   - prefill token 网格优先使用显式配置的 `P_PREFILL_CAPTURE_TOKENS`（逗号分隔，排序去重，支持中文逗号）；未设置时回退为 `(SPEC_TOKENS + 1) × 1..MAX_NUM_SEQS`。`P_CAPTURE_MODE=PIECEWISE` 等 token 图模式下 `check.py` 会对未设置档位给出警告。
   - `FULL_DECODE_ONLY`：decode 使用请求数网格 `1..MAX_NUM_SEQS`，并显式写入空的 `prefill_cudagraph_capture_token_sizes`。
@@ -167,6 +168,7 @@ PD 模式建议使用 `MooncakeConnectorV2`（`kv-p.json` / `kv-d.json` 的第�
 - `ROUTER_IMPL=layerwise` 与 `use_layerwise=true` 必须配套：Mooncake `use_layerwise=true` 要求 `ROUTER_IMPL=layerwise`；AscendStore layerwise 还要求 kv-p/kv-d 两侧的 MooncakeConnectorV2 都设置 `use_layerwise=true`（提供 slot-release fence）。`check.py` 会校验这些组合。
 - 切换连接器会改变 KV 物理布局，必须从空池开始。`make down` 会删除 `/dev/shm` 中的 memcache 段，不应复用旧池对象。
 - `mmc-local.conf` 的 `world_size`：PD 模式 `check.py` 要求不小于 `TP × 2`，单实例启用 KV 池时要求不小于 `TP`。
+- **PD + HiSparse Decode（Qwen4 QSA C8）**：P 侧 `kv-p.json` 仅用普通 Prefill KV（`kv_producer`，不含 `HiSparseConnector`）；D 侧 `kv-d.json` 顶层为 `MultiConnector` + `kv_consumer`，`HiSparseConnector`（`host_pool_gib`）**必须排在** `MooncakeConnectorV2`（`transfer_backend=memfabric`、`use_layerwise=false`）之前。D 侧需设置 `D_ATTENTION_CONFIG=@/opt/vllm/hosts/<host>/attention-d.json`（含 `hisparse_config`，见 `hosts/attention-d.json.example`），P 侧 `P_ATTENTION_CONFIG` 留空且不得包含 `hisparse_config`。`check.py` 会按模型 `config.json` 与 `max_model_len/block_size` 估算 `host_pool_gib` 启动下限（Qwen4 按每 rank 计费，包含 MTP draft 层），并拒绝 `memfabric_host_staging`、非法 `memfabric_transfer_protocol` 等无效项。
 
 ## Router / Gateway 运行参数
 

@@ -16,6 +16,8 @@ SPEC="$(effective S SPEC_TOKENS)"
 CAPTURE_MODE="$(effective S CAPTURE_MODE)"
 PREFILL_TOKENS="$(effective S PREFILL_CAPTURE_TOKENS)"
 SPEC_METHOD="$(effective S SPEC_METHOD)"
+SPEC_ENFORCE_EAGER="$(effective S SPEC_ENFORCE_EAGER)"
+SPEC_INDEX_SHARE="$(effective S SPEC_INDEX_SHARE)"
 : "${MAX_SEQS:?MAX_NUM_SEQS 未设置}" "${SPEC:?SPEC_TOKENS 未设置}" "${CAPTURE_MODE:?S_CAPTURE_MODE 未设置}"
 
 build_args S
@@ -42,7 +44,7 @@ elif (( SPEC > 0 )); then
   fi
   ARGS+=(
     --speculative-config
-    "{\"method\":\"$SPEC_METHOD\",\"num_speculative_tokens\":$SPEC,\"enforce_eager\":${SPEC_ENFORCE_EAGER:-false}}"
+    "{\"method\":\"$SPEC_METHOD\",\"num_speculative_tokens\":$SPEC,\"enforce_eager\":${SPEC_ENFORCE_EAGER:-false},\"index_share_for_mtp_iteration\":${SPEC_INDEX_SHARE:-false}}"
   )
 fi
 

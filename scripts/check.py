@@ -32,6 +32,7 @@ try:  # 作为包导入（pytest: scripts.check）
         check_config_references,
         check_kv_p,
         check_mmc_local,
+        check_pd_hisparse,
         check_ports,
         check_preempt_offload,
         check_required_env,
@@ -66,6 +67,7 @@ except ImportError:  # 作为脚本直接运行（python3 scripts/check.py <host
         check_config_references,
         check_kv_p,
         check_mmc_local,
+        check_pd_hisparse,
         check_ports,
         check_preempt_offload,
         check_required_env,
@@ -173,6 +175,9 @@ def main(
 
     tp = int(real.get("COMMON_TP") or 0)
     errors.extend(check_kv_p(real, mode, conf, tp, host))
+    errors.extend(
+        check_pd_hisparse(real, mode, conf, root=root, tp=tp, fs=host)
+    )
     errors.extend(check_router_kv_compat(real, mode, conf, root=root, fs=host))
     errors.extend(check_mmc_local(real, mode, conf, tp, host))
     errors.extend(check_single_kv(real, mode, conf, root, tp, host))

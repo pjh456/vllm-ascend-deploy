@@ -22,10 +22,23 @@ ARGS+=(
   "$(compilation_config "$CAPTURE_MODE" "$MAX_SEQS" "$SPEC")"
 )
 
+# 投机解码：
+#   DRAFT 非空           -> 外部 draft 模型（dflash 等）
+#   DRAFT 为空且 SPEC>0  -> 模型自带的 MTP 头（Qwen4 用 qwen3_5_mtp）
 if [[ -n "${DRAFT:-}" ]]; then
   ARGS+=(
     --speculative-config
     "{\"method\":\"${SPEC_METHOD:-dflash}\",\"model\":\"$DRAFT\",\"num_speculative_tokens\":$SPEC}"
+  )
+elif (( SPEC > 0 )); then
+  SPEC_METHOD="${SPEC_METHOD:-qwen3_5_mtp}"
+  if [[ "$SPEC_METHOD" == dflash* ]]; then
+    echo "[decode] SPEC_METHOD=${SPEC_METHOD} 需要 DRAFT，但 DRAFT 为空" >&2
+    exit 1
+  fi
+  ARGS+=(
+    --speculative-config
+    "{\"method\":\"$SPEC_METHOD\",\"num_speculative_tokens\":$SPEC,\"enforce_eager\":${SPEC_ENFORCE_EAGER:-false},\"index_share_for_mtp_iteration\":${SPEC_INDEX_SHARE:-false}}"
   )
 fi
 

@@ -16,7 +16,11 @@ PD_ONLY_KEYS = {
 }
 # 兼容老配置：这些键允许缺省
 OPTIONAL_KEYS = {
-    "STACK_MODE", "SPEC_ENFORCE_EAGER", "ROUTER_IMPL", "HUGEPAGES_REQUIRED",
+    "STACK_MODE",
+    "SPEC_ENFORCE_EAGER",
+    "SPEC_INDEX_SHARE",
+    "ROUTER_IMPL",
+    "HUGEPAGES_REQUIRED",
 }
 _SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*$", re.I)
 

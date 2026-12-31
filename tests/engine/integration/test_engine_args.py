@@ -262,3 +262,77 @@ def test_invalid_prefill_capture_tokens_fails():
     }
     proc = _bash("prefill.sh", env)
     assert "P_PREFILL_CAPTURE_TOKENS 非法" in proc.stderr
+
+
+def test_prefill_decode_native_mtp_config_matches_single():
+    base = {
+        "HOME": "/tmp",
+        "DRY_RUN": "1",
+        "HOST_ID": "h",
+        "BIND_IP": "127.0.0.1",
+        "NIC": "eth0",
+        "MODEL": "/models/m",
+        "P_PORT": "8100",
+        "P_NPUS": "0,1",
+        "P_MAX_NUM_SEQS": "4",
+        "D_PORT": "8200",
+        "D_NPUS": "0,1",
+        "D_MAX_NUM_SEQS": "4",
+        "SPEC_TOKENS": "3",
+        "SPEC_METHOD": "qwen3_5_mtp",
+        "SPEC_ENFORCE_EAGER": "false",
+        "SPEC_INDEX_SHARE": "true",
+        "P_CAPTURE_MODE": "NONE",
+        "D_CAPTURE_MODE": "FULL_DECODE_ONLY",
+    }
+    for script, port_key in (("prefill.sh", "P_PORT"), ("decode.sh", "D_PORT")):
+        proc = _bash(script, {**base, port_key: "8100" if "P" == port_key[0] else "8200"})
+        assert proc.returncode == 0, proc.stderr
+        argv = shlex.split(proc.stdout)
+        spec = json.loads(argv[argv.index("--speculative-config") + 1])
+        assert spec == {
+            "method": "qwen3_5_mtp",
+            "num_speculative_tokens": 3,
+            "enforce_eager": False,
+            "index_share_for_mtp_iteration": True,
+        }
+
+    # DRAFT 为空且 SPEC_METHOD=dflash* -> 报错
+    for script in ("prefill.sh", "decode.sh"):
+        proc_err = _bash(script, {**base, "SPEC_METHOD": "dflash2"})
+        assert proc_err.returncode == 1
+        assert "需要 DRAFT" in proc_err.stderr
+
+    # DRAFT 非空仍走外部 draft 分支
+    for script in ("prefill.sh", "decode.sh"):
+        proc_draft = _bash(
+            script,
+            {**base, "DRAFT": "/models/draft", "SPEC_METHOD": "dflash"},
+        )
+        assert proc_draft.returncode == 0, proc_draft.stderr
+        argv = shlex.split(proc_draft.stdout)
+        spec = json.loads(argv[argv.index("--speculative-config") + 1])
+        assert spec["method"] == "dflash"
+        assert spec["model"] == "/models/draft"
+
+    # single 也接受 SPEC_INDEX_SHARE 前缀覆盖
+    single_env = {
+        "HOME": "/tmp",
+        "DRY_RUN": "1",
+        "HOST_ID": "h",
+        "BIND_IP": "127.0.0.1",
+        "NIC": "eth0",
+        "MODEL": "/models/m",
+        "S_PORT": "8300",
+        "S_NPUS": "0,1",
+        "S_MAX_NUM_SEQS": "4",
+        "S_SPEC_TOKENS": "3",
+        "S_SPEC_METHOD": "qwen3_5_mtp",
+        "S_SPEC_INDEX_SHARE": "true",
+        "S_CAPTURE_MODE": "FULL_DECODE_ONLY",
+    }
+    proc_single = _bash("single.sh", single_env)
+    assert proc_single.returncode == 0, proc_single.stderr
+    argv = shlex.split(proc_single.stdout)
+    spec = json.loads(argv[argv.index("--speculative-config") + 1])
+    assert spec["index_share_for_mtp_iteration"] is True
