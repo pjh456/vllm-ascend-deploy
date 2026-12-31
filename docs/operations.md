@@ -18,7 +18,7 @@
 | `make check HOST=node1` | 校验路径、端口、JSON、TP/world_size 一致性、权限/大页/编译缓存与 `compose config`（按 `STACK_MODE`） |
 | `make args HOST=node1 [SERVICE=decode]` | 以 `DRY_RUN=1` 打印最终启动参数；PD 默认 `prefill`，单实例默认 `single` |
 | `make up HOST=node1 [UP_TIMEOUT=1800]` | 清理大页残留并执行 `check` 后按 `STACK_MODE` 启动对应 profile，等待健康检查 |
-| `make down HOST=node1` | 停止并移除容器，删除 `mmc-shm` 卷并清理 `/dev/hugepages` 残留 |
+| `make down HOST=node1` | 停止并移除当前项目在 `pd`/`single` 两种 profile 下的容器（切换 `STACK_MODE` 后也能清掉旧模式容器），删除 `mmc-shm` 卷并清理 `/dev/hugepages` 残留 |
 | `make clean-hugepages HOST=node1` | 仅清理 `/dev/hugepages/memfabric_hybrid_*` 残留（存在运行中容器挂载时自动跳过） |
 | `make logs HOST=node1` | 跟踪日志 |
 | `make ps HOST=node1` | 查看状态 |

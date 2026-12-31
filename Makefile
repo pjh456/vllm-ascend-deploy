@@ -13,10 +13,14 @@ MODE := $(if $(strip $(MODE)),$(strip $(MODE)),pd)
 
 PROJECT := vllm-$(subst .,-,$(HOST))
 
-COMPOSE := STACK_DIR=$(STACK_DIR) docker compose -p $(PROJECT) --profile $(MODE) \
+COMPOSE_BASE := STACK_DIR=$(STACK_DIR) docker compose -p $(PROJECT) \
              --env-file versions.env \
              --env-file hosts/$(HOST)/.env \
              -f compose.yaml -f hosts/$(HOST)/host.yaml
+COMPOSE := $(COMPOSE_BASE) --profile $(MODE)
+# down 需要覆盖两种 profile：切换 STACK_MODE 后旧模式的容器不属于当前 profile，
+# 只按 MODE down 会留下旧服务的容器/卷占用。
+COMPOSE_DOWN := $(COMPOSE_BASE) --profile pd --profile single
 
 .PHONY: guard init check up down clean-hugepages logs ps install-unit args up-service restart-service router perf test
 
@@ -43,7 +47,7 @@ up: guard
 # 文件删除后 HugePages_Free 才会恢复。单服务重启不调用该清理，避免误删
 # 另一个仍在运行实例的大页文件。
 down: guard
-	@$(COMPOSE) down --volumes
+	@$(COMPOSE_DOWN) down --volumes
 	@scripts/cleanup-hugepages.sh "$(HOST)"
 
 clean-hugepages: guard
