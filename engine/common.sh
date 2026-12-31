@@ -181,5 +181,11 @@ for mod, sub in (("mooncake", ""), ("memcache_hybrid", "lib")):
 print(":".join(p for p in out if p))
 PY
 )"
+  # The compiled vllm_ascend_C extension links libvllm_ascend_kernels.so from
+  # the vllm_ascend package directory. Some image builds emit a literal
+  # "$$ORIGIN" RUNPATH, so add that directory explicitly before importing it.
+  _va_pkg="${VLLM_ASCEND_DIR:-/vllm-workspace/vllm-ascend}/vllm_ascend"
+  [[ -d "$_va_pkg" ]] || _va_pkg=""
+  _lib_paths="${_lib_paths:+${_lib_paths}:}${_va_pkg}"
   export LD_LIBRARY_PATH="${_lib_paths}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
