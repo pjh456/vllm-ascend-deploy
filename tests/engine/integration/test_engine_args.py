@@ -83,6 +83,7 @@ def test_build_args_precedence_alias_bool_and_file_merge(tmp_path):
         "P_EMPTY_VALUE": "",
         "P_NPUS": "0,1,2,3",
         "P_SPEC_TOKENS": "6",
+        "P_SPEC_INDEX_SHARE": "true",
         "P_ADDITIONAL_CONFIG": f"@{a},@{b}",
         "COMMON_TOOL_PARSER": "qwen3_coder",
         "D_TOOL_PARSER": "decode-parser",
@@ -103,6 +104,7 @@ def test_build_args_precedence_alias_bool_and_file_merge(tmp_path):
     assert "--empty-value" not in tokens
     assert "--npus" not in tokens
     assert "--spec-tokens" not in tokens
+    assert "--spec-index-share" not in tokens
     assert tokens[tokens.index("--tool-call-parser") + 1] == "qwen3_coder"
     assert "--no-mm-device-do-normalize" in tokens
     merged = json.loads(tokens[tokens.index("--additional-config") + 1])
